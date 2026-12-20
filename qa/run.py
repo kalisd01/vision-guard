@@ -23,8 +23,8 @@ class Ctx:
     def reconnect_pub(self):
         try:
             self.pub.close()
-        except Exception:
-            pass
+        except Exception as e:  # the old connection may already be dead after a broker kill
+            print(f"       (old test client did not close cleanly: {type(e).__name__}: {e})", flush=True)
         self.pub = Pub(client_id=f"qa-frigate-{time.time():.0f}")
 
 
