@@ -1,0 +1,177 @@
+"""The alert engine: routes Frigate MQTT messages to rules and acts on changes.
+
+Thread-safe: the MQTT thread calls `handle_message`, a ticker thread calls
+`tick` once a second, and the web thread calls `acknowledge` / `status`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import threading
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Protocol
+
+from paho.mqtt.client import topic_matches_sub
+
+from .rules import Rule
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Alert:
+    rule_id: str
+    rule_name: str
+    rule_type: str
+    severity: str
+    camera: str | None
+    message: str
+    started_at: float
+    ended_at: float | None = None
+    acked_at: float | None = None
+    id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class AlertSink(Protocol):
+    def alert_raised(self, alert: Alert, rule: Rule) -> None: ...
+    def alert_cleared(self, alert: Alert, rule: Rule) -> None: ...
+
+
+class Engine:
+    def __init__(
+        self,
+        rules: list[Rule],
+        topic_prefix: str = "frigate",
+        tz: dt.tzinfo | None = None,
+        sinks: list[AlertSink] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        ids = [r.id for r in rules]
+        if len(ids) != len(set(ids)):
+            raise ValueError("rule ids must be unique")
+        self.rules = rules
+        self.prefix = topic_prefix
+        self.tz = tz
+        self.sinks = sinks or []
+        self.clock = clock
+        self.active: dict[str, Alert] = {}
+        self.history: list[Alert] = []  # recent alerts, newest last
+        self.history_size = 200
+        self.lock = threading.RLock()
+        self._routes = [(t, r) for r in rules for t in r.topics(topic_prefix)]
+        self.started_at = clock()
+        self.last_message_at: float | None = None
+
+    # ---- inputs --------------------------------------------------------
+
+    def subscriptions(self) -> list[str]:
+        return sorted({t for t, _ in self._routes})
+
+    def handle_message(self, topic: str, payload: bytes | str, now: float | None = None) -> None:
+        now = self.clock() if now is None else now
+        text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else payload
+        with self.lock:
+            self.last_message_at = now
+            for sub, rule in self._routes:
+                if topic_matches_sub(sub, topic):
+                    rule.on_message(topic, text, now)
+                    self._evaluate(rule, now)
+
+    def tick(self, now: float | None = None) -> None:
+        now = self.clock() if now is None else now
+        with self.lock:
+            for rule in self.rules:
+                self._evaluate(rule, now)
+        for sink in self.sinks:  # e.g. the tower switching the buzzer off
+            if hasattr(sink, "tick"):
+                sink.tick()
+
+    def acknowledge(self, alert_id: int | None = None) -> int:
+        """Acknowledge one active alert (or all). Silences the buzzer."""
+        now = self.clock()
+        count = 0
+        with self.lock:
+            for alert in self.active.values():
+                if alert.acked_at is None and (alert_id is None or alert.id == alert_id):
+                    alert.acked_at = now
+                    count += 1
+                    for sink in self.sinks:
+                        if hasattr(sink, "alert_acked"):
+                            sink.alert_acked(alert)
+        return count
+
+    # ---- core ----------------------------------------------------------
+
+    def _evaluate(self, rule: Rule, now: float) -> None:
+        change = rule.debouncer.update(rule.raw(now, self.tz), now)
+        if change is True:
+            alert = Alert(
+                rule_id=rule.id,
+                rule_name=rule.name,
+                rule_type=rule.type,
+                severity=rule.severity,
+                camera=rule.camera,
+                message=rule.describe(),
+                # Backdate to when the condition actually started.
+                started_at=now - rule.debouncer.trigger_after,
+            )
+            self.active[rule.id] = alert
+            self.history.append(alert)
+            del self.history[: -self.history_size]
+            log.warning("ALERT raised: %s - %s", rule.name, alert.message)
+            self._emit("alert_raised", alert, rule)
+        elif change is False:
+            alert = self.active.pop(rule.id, None)
+            if alert is not None:
+                alert.ended_at = now
+                log.info("ALERT cleared: %s", rule.name)
+                self._emit("alert_cleared", alert, rule)
+
+    def _emit(self, method: str, alert: Alert, rule: Rule) -> None:
+        for sink in self.sinks:
+            try:
+                getattr(sink, method)(alert, rule)
+            except Exception:  # one broken output must not stop the others
+                log.exception("%s failed in %s", method, type(sink).__name__)
+
+    # ---- introspection -------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        now = self.clock()
+        with self.lock:
+            rules = []
+            for r in self.rules:
+                rules.append(
+                    {
+                        "id": r.id,
+                        "name": r.name,
+                        "type": r.type,
+                        "camera": r.camera,
+                        "severity": r.severity,
+                        "in_schedule": r.in_schedule(now, self.tz),
+                        "value": r.last_value,
+                        "value_age": None if r.last_value_at is None else round(now - r.last_value_at, 1),
+                        "condition": r.raw(now, self.tz),
+                        "active": r.debouncer.active,
+                        "pending_seconds": _round(r.debouncer.seconds_pending(now)),
+                        "trigger_after": r.debouncer.trigger_after,
+                        "clear_after": r.debouncer.clear_after,
+                    }
+                )
+            return {
+                "now": now,
+                "uptime": round(now - self.started_at),
+                "last_message_age": None if self.last_message_at is None else round(now - self.last_message_at, 1),
+                "rules": rules,
+                "active": [a.to_dict() for a in self.active.values()],
+                "history": [a.to_dict() for a in reversed(self.history[-50:])],
+            }
+
+
+def _round(v: float | None) -> float | None:
+    return None if v is None else round(v, 1)

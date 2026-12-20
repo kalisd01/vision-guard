@@ -1,0 +1,14 @@
+# Raspberry Pi 5 + Raspberry Pi AI HAT+ (Hailo-8 / Hailo-8L).
+# Host prerequisite: Hailo driver installed (see docs/deploy-pi5.md).
+services:
+  frigate:
+    devices:
+      - /dev/hailo0
+      - /dev/dri:/dev/dri      # Pi 5 has no H.264 hardware decode; kept for future boards
+  arivien:
+    environment:
+      TOWER_DRIVER: gpio
+      GPIOZERO_PIN_FACTORY: lgpio
+    devices:
+      - /dev/gpiochip0
+      - /dev/gpiochip4         # Pi 5 header GPIO (RP1) on older kernels
