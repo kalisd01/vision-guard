@@ -93,7 +93,11 @@ const time = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:"2-digit", m
 const dur = s => s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s/60)}m ${Math.round(s%60)}s` : `${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`;
 if (!$("frigate").getAttribute("href")) $("frigate").style.display = "none";
 
-async function post(url) { await fetch(url, {method:"POST"}); refresh(); }
+async function post(url) {
+  const r = await fetch(url, {method:"POST", headers:{"X-Arivien-Action":"1"}});
+  if (!r.ok) alert(`Action failed (${r.status})`);
+  refresh();
+}
 
 function ruleState(r) {
   if (!r.in_schedule) return `<span class="pill off">off schedule</span>`;

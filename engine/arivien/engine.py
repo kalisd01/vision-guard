@@ -15,9 +15,13 @@ from typing import Any, Callable, Protocol
 
 from paho.mqtt.client import topic_matches_sub
 
-from .rules import Rule
+from .rules import FrigateOfflineRule, LinkRule, Rule
 
 log = logging.getLogger(__name__)
+
+# Frigate's payloads are counts, class names or "online"/"offline". Anything
+# longer is garbage; keeping it would bloat every dashboard refresh.
+MAX_PAYLOAD_CHARS = 256
 
 
 @dataclass
@@ -75,12 +79,29 @@ class Engine:
     def handle_message(self, topic: str, payload: bytes | str, now: float | None = None) -> None:
         now = self.clock() if now is None else now
         text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else payload
+        if len(text) > MAX_PAYLOAD_CHARS:
+            log.warning("ignoring oversized payload (%d chars) on %s", len(text), topic)
+            return
         with self.lock:
             self.last_message_at = now
             for sub, rule in self._routes:
                 if topic_matches_sub(sub, topic):
-                    rule.on_message(topic, text, now)
+                    try:
+                        rule.on_message(topic, text, now)
+                        self._evaluate(rule, now)
+                    except Exception:  # one bad message must never stop monitoring
+                        log.exception("rule %s failed on %s=%r", rule.id, topic, text[:60])
+
+    def set_link(self, connected: bool, now: float | None = None) -> None:
+        """Report the MQTT broker connection state (from the MQTT thread)."""
+        now = self.clock() if now is None else now
+        with self.lock:
+            for rule in self.rules:
+                if isinstance(rule, LinkRule):
+                    rule.set_connected(connected, now)
                     self._evaluate(rule, now)
+                if connected and isinstance(rule, FrigateOfflineRule) and rule.watch_since is None:
+                    rule.watch_since = now
 
     def tick(self, now: float | None = None) -> None:
         now = self.clock() if now is None else now

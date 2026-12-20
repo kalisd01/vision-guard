@@ -1,5 +1,5 @@
 # Raspberry Pi 5 + Raspberry Pi AI HAT+ (Hailo-8 / Hailo-8L).
-# Host prerequisite: Hailo driver installed (see docs/deploy-pi5.md).
+# Host prerequisite: Hailo driver installed (see Frigate's Hailo install docs).
 services:
   frigate:
     devices:
@@ -10,5 +10,10 @@ services:
       TOWER_DRIVER: gpio
       GPIOZERO_PIN_FACTORY: lgpio
     devices:
-      - /dev/gpiochip0
-      - /dev/gpiochip4         # Pi 5 header GPIO (RP1) on older kernels
+      # The 40-pin header is /dev/gpiochip0 on current Raspberry Pi OS kernels
+      # (it was /dev/gpiochip4 on early Pi 5 kernels). A device listed here
+      # that does not exist stops the container from starting, so only one is
+      # listed: set ARIVIEN_GPIOCHIP in .env if `gpioinfo` shows another.
+      - ${ARIVIEN_GPIOCHIP:-/dev/gpiochip0}
+    group_add:
+      - "${GPIO_GID:-997}"     # `getent group gpio` on the Pi

@@ -7,3 +7,7 @@ config/frigate/backup.db
 __pycache__/
 *.egg-info/
 .pytest_cache/
+qa/out/
+qa/probe.py
+engine/build/
+*.egg-info/

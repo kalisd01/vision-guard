@@ -61,12 +61,12 @@ objects:
 
 record:
   enabled: true
-  retain:
+  motion:          # keep footage with motion for 3 days (Frigate 0.18 format)
     days: 3
-    mode: motion
   alerts:
     retain:
       days: 14
+      mode: motion
 
 snapshots:
   enabled: true

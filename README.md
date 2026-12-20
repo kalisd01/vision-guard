@@ -38,10 +38,30 @@ business rules, timers, the shop-floor tower, and SME notifications.
 | 2. Station absence / dwell | Frigate **zone** over the workstation; engine watches `frigate/<zone>/person` and alerts if it is 0 for longer than `trigger_after` → `absence` rule |
 | 3. Restricted zone | Frigate zone over the stockroom → `restricted_zone` rule, optionally limited to after-hours with `schedule` |
 | 4. Physical + digital alerting | `tower` (red/green/buzzer via Pi GPIO or LCUS USB relay) + `notify` (webhook, WhatsApp, ntfy) |
-| Option A (offline edge) | All of the above runs on the box. Notifications are optional; with none configured, nothing leaves the LAN. |
+| Option A (offline edge) | All of the above runs on the box. Notifications are optional; with none configured, no camera data leaves the LAN. Internet is needed once at setup: Frigate downloads the Hailo detection model and the MobileNetV2 weights used to train tray models. Do the setup (and any re-training) before the box goes on an isolated network. |
 
 PPE detection (optional in the spec) needs a PPE-trained detector model, which
 isn't included yet.
+
+## Safety nets
+
+The box must never show "all clear" while it is actually blind. These checks
+are built in and raise a critical alert (red light, buzzer, notification):
+
+| Check | Fires when |
+|---|---|
+| Monitoring link lost | The engine cannot reach the MQTT broker for 30 s (`broker_link`) |
+| Frigate offline | Frigate reports offline, or has not reported within 60 s of startup (`frigate_offline`) |
+
+Also: garbage or oversized camera messages are ignored, notifications are
+retried (2, 5, 15, 30 s) and each channel has its own queue so one dead
+service never delays the others, dashboard buttons refuse requests from other
+websites, and the dashboard can be password-protected with `DASHBOARD_PASSWORD`.
+
+Known limitation: Frigate does not keep zone counts on the broker. If only the
+engine restarts mid-shift, an absence rule shows "waiting for data" until the
+next change in that zone. Restart with `docker compose restart` (Frigate too)
+to get fresh counts at once.
 
 ## Quick start
 
@@ -135,4 +155,17 @@ python -m arivien.app --config ../config/arivien.yml --port 8080
 ```
 
 API: `GET /api/status`, `GET /api/alerts`, `POST /api/alerts/{id}/ack`,
-`POST /api/ack`, `POST /api/tower/test`. Interactive docs are at `/api/docs`.
+`POST /api/ack`, `POST /api/tower/test`. POST requests must send the header
+`X-Arivien-Action: 1`. Interactive docs are at `/api/docs`.
+
+## User-level test suite
+
+`qa/` drives the real engine process with a real Mosquitto broker, fake
+Frigate / webhook / ntfy / WhatsApp servers and a real Chromium browser:
+setup mistakes, every rule, hostile input, broker/Frigate/internet/power
+failures, the dashboard, relay hardware (virtual serial port, mock GPIO),
+notifications, load and a soak run. Needs `mosquitto` and Node Playwright.
+
+```bash
+cd qa && python run.py --label mine
+```

@@ -53,7 +53,8 @@ class WhatsAppChannel(Channel):
     """
 
     def __init__(self, cfg: dict[str, Any], http: httpx.Client, tz) -> None:
-        self.base = f"https://graph.facebook.com/{cfg.get('api_version', 'v21.0')}/{cfg['phone_number_id']}"
+        api_base = cfg.get("api_base", "https://graph.facebook.com").rstrip("/")
+        self.base = f"{api_base}/{cfg.get('api_version', 'v21.0')}/{cfg['phone_number_id']}"
         self.headers = {"Authorization": f"Bearer {cfg['token']}"}
         self.to = cfg["to"] if isinstance(cfg["to"], list) else [cfg["to"]]
         self.mode = cfg.get("mode", "template")
@@ -61,6 +62,8 @@ class WhatsAppChannel(Channel):
         self.language = cfg.get("language", "en")
         self.http = http
         self.tz = tz
+        self._retry_key: tuple | None = None
+        self._retry_to: list[str] = []
 
     def _upload(self, jpeg: bytes) -> str:
         r = self.http.post(
@@ -92,11 +95,21 @@ class WhatsAppChannel(Channel):
         else:
             msg = {"type": "text", "text": {"body": text}}
 
-        for number in self.to:
+        # On a retry of the same alert, send only to numbers that failed before.
+        key = (event, alert["rule_id"], alert["started_at"])
+        targets = self._retry_to if getattr(self, "_retry_key", None) == key else self.to
+        temporary = []
+        for number in targets:
             payload = {"messaging_product": "whatsapp", "to": str(number), **msg}
             r = self.http.post(f"{self.base}/messages", headers=self.headers, json=payload)
             if r.status_code >= 400:
                 log.error("WhatsApp send to %s failed: %s %s", number, r.status_code, r.text[:300])
+                if r.status_code >= 500 or r.status_code == 429:
+                    temporary.append(str(number))
+        if temporary:
+            self._retry_key, self._retry_to = key, temporary
+            raise RuntimeError(f"WhatsApp temporarily failed for {len(temporary)} recipient(s)")
+        self._retry_key, self._retry_to = None, []
 
 
 class NtfyChannel(Channel):
@@ -109,20 +122,22 @@ class NtfyChannel(Channel):
         self.http = http
 
     def send(self, event, alert, text, snapshot):
-        headers = {
-            "Title": f"Arivien: {alert['rule_name']}",
-            "Priority": {"critical": "5", "warning": "4"}.get(alert["severity"], "3") if event == "raised" else "2",
-            "Tags": "rotating_light" if event == "raised" else "white_check_mark",
+        # Title, message and tags go in the URL query, not in HTTP headers:
+        # headers must be plain ASCII, so an emoji or a Hindi/Telugu rule name
+        # there makes every push fail. ntfy reads the same fields from the query.
+        params = {
+            "title": f"Arivien: {alert['rule_name']}",
+            "priority": {"critical": "5", "warning": "4"}.get(alert["severity"], "3") if event == "raised" else "2",
+            "tags": "rotating_light" if event == "raised" else "white_check_mark",
         }
         if self.click:
-            headers["Click"] = self.click
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+            params["click"] = self.click
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         if snapshot and event == "raised":
-            headers.update({"Filename": "snapshot.jpg", "Message": text.replace("\n", " ")})
-            self.http.put(self.url, content=snapshot, headers=headers).raise_for_status()
+            params.update({"filename": "snapshot.jpg", "message": text})
+            self.http.put(self.url, params=params, content=snapshot, headers=headers).raise_for_status()
         else:
-            self.http.post(self.url, content=text.encode(), headers=headers).raise_for_status()
+            self.http.post(self.url, params=params, content=text.encode(), headers=headers).raise_for_status()
 
 
 class Notifier:
@@ -145,7 +160,11 @@ class Notifier:
         if cfg.get("ntfy", {}).get("topic"):
             self.channels.append(("ntfy", NtfyChannel(cfg["ntfy"], self.http)))
         self.last_sent: dict[str, float] = {}
-        self.suppressed: set[int] = set()  # alert ids whose "raised" was skipped
+        # (rule_id, started_at) of alerts whose "raised" message was skipped
+        self.suppressed: set[tuple[str, float]] = set()
+        # Seconds to wait before each retry when a channel fails (network
+        # blip, router reboot, server restarting). After the last one, give up.
+        self.retry_delays = [float(x) for x in cfg.get("retry_delays", [2, 5, 15, 30])]
         self.q: queue.Queue = queue.Queue(maxsize=100)
         threading.Thread(target=self._worker, daemon=True, name="notifier").start()
         log.info("notification channels: %s", [n for n, _ in self.channels] or "none")
@@ -157,7 +176,7 @@ class Notifier:
         now = time.time()
         if now - self.last_sent.get(rule.id, 0) < self.cooldown:
             log.info("notification for %s suppressed (cooldown)", rule.id)
-            self.suppressed.add(id(alert))
+            self.suppressed.add((alert.rule_id, alert.started_at))
             return
         self.last_sent[rule.id] = now
         self._enqueue("raised", alert)
@@ -165,8 +184,9 @@ class Notifier:
     def alert_cleared(self, alert, rule) -> None:
         if not rule.notify or not self.channels or not self.notify_on_clear:
             return
-        if id(alert) in self.suppressed:  # never told anyone it started
-            self.suppressed.discard(id(alert))
+        key = (alert.rule_id, alert.started_at)
+        if key in self.suppressed:  # never told anyone it started
+            self.suppressed.discard(key)
             return
         self._enqueue("cleared", alert)
 
@@ -195,12 +215,44 @@ class Notifier:
             return None
 
     def _worker(self) -> None:
+        """Prepare each alert once, then hand it to every channel's own queue.
+
+        Each channel has its own thread, so one slow or hung service (a
+        WhatsApp outage, an unreachable webhook) can never delay alerts on the
+        other channels or later alerts on fast channels.
+        """
         while True:
             event, alert = self.q.get()
             text = self._text(event, alert)
             snapshot = self._snapshot(alert["camera"]) if event == "raised" else None
-            for name, ch in self.channels:
+            for name, ch in list(self.channels):
+                try:
+                    self._channel_queue(name, ch).put_nowait((event, alert, text, snapshot))
+                except queue.Full:
+                    log.error("%s queue full; dropping %s for %s", name, event, alert["rule_id"])
+
+    def _channel_queue(self, name: str, ch: Channel) -> queue.Queue:
+        queues = self.__dict__.setdefault("_queues", {})
+        if id(ch) not in queues:
+            q: queue.Queue = queue.Queue(maxsize=100)
+            queues[id(ch)] = q
+            threading.Thread(target=self._channel_worker, args=(name, ch, q), daemon=True,
+                             name=f"notify-{name}").start()
+        return queues[id(ch)]
+
+    def _channel_worker(self, name: str, ch: Channel, q: queue.Queue) -> None:
+        while True:
+            event, alert, text, snapshot = q.get()
+            for attempt in range(len(self.retry_delays) + 1):
                 try:
                     ch.send(event, alert, text, snapshot)
+                    if attempt:
+                        log.info("%s notification delivered on retry %d", name, attempt)
+                    break
                 except Exception as e:
-                    log.error("%s notification failed: %s", name, e)
+                    log.error("%s notification failed (attempt %d): %s", name, attempt + 1, e)
+                    if attempt < len(self.retry_delays):
+                        time.sleep(self.retry_delays[attempt])
+            else:
+                log.error("%s notification for %s given up after %d attempts",
+                          name, alert["rule_id"], len(self.retry_delays) + 1)

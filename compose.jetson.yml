@@ -11,4 +11,6 @@ services:
     environment:
       TOWER_DRIVER: serial     # Jetson: use a USB relay board
     devices:
-      - /dev/ttyUSB0
+      - ${ARIVIEN_RELAY_PORT:-/dev/ttyUSB0}
+    group_add:
+      - "${DIALOUT_GID:-20}"   # `getent group dialout` on the Jetson

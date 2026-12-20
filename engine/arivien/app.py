@@ -5,18 +5,20 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import sys
 import threading
 import time
 import zoneinfo
 
 import paho.mqtt.client as mqtt
 import uvicorn
+import yaml
 
 from . import config as config_mod
 from .engine import Engine
 from .notify import Notifier
 from .outputs import TowerController, make_driver
-from .rules import build_offline_rule, build_rule
+from .rules import build_link_rule, build_offline_rule, build_rule
 from .store import AlertStore
 from .web import create_app
 
@@ -30,6 +32,9 @@ def build(cfg: dict):
     offline_cfg = cfg.get("frigate_offline", {})
     if offline_cfg.get("enabled", True):
         rules.append(build_offline_rule(offline_cfg))
+    link_cfg = cfg.get("broker_link", {})
+    if link_cfg.get("enabled", True):
+        rules.append(build_link_rule(link_cfg))
 
     tower_cfg = cfg.get("tower", {})
     tower = TowerController(make_driver(tower_cfg), buzzer_seconds=float(tower_cfg.get("buzzer_seconds", 5)))
@@ -44,7 +49,7 @@ def build(cfg: dict):
         tz=tz,
         sinks=[store, tower, notifier],
     )
-    return engine, tower, store, site, frigate.get("ui_url")
+    return engine, tower, store, site, frigate.get("ui_url"), cfg.get("web", {})
 
 
 def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
@@ -53,11 +58,17 @@ def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
     if m.get("username"):
         client.username_pw_set(m["username"], m.get("password"))
     client.reconnect_delay_set(1, 30)
+    # Never let an exception in a callback kill the network thread: a dead
+    # thread means no more camera data while the dashboard still says "OK".
+    client.suppress_exceptions = True
+    engine.set_link(False)  # not connected yet; alerts if it never connects
 
     def on_connect(c, userdata, flags, reason, props):
         if reason.is_failure:
             log.error("MQTT connect failed: %s", reason)
+            engine.set_link(False)
             return
+        engine.set_link(True)
         subs = engine.subscriptions()
         log.info("MQTT connected; subscribing to %d topics", len(subs))
         for t in subs:
@@ -65,9 +76,13 @@ def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
 
     def on_disconnect(c, userdata, flags, reason, props):
         log.warning("MQTT disconnected (%s); reconnecting", reason)
+        engine.set_link(False)
 
     def on_message(c, userdata, msg):
-        engine.handle_message(msg.topic, msg.payload)
+        try:
+            engine.handle_message(msg.topic, msg.payload)
+        except Exception:
+            log.exception("could not handle message on %s", msg.topic)
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
@@ -75,6 +90,11 @@ def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
     client.connect_async(m.get("host", "mosquitto"), int(m.get("port", 1883)), keepalive=30)
     client.loop_start()
     return client
+
+
+def _fatal(message: str) -> None:
+    log.error("Cannot start: %s", message)
+    sys.exit(2)
 
 
 def main() -> None:
@@ -86,8 +106,23 @@ def main() -> None:
     args = p.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
-    cfg = config_mod.load(args.config)
-    engine, tower, store, site, ui_url = build(cfg)
+    try:
+        cfg = config_mod.load(args.config)
+        engine, tower, store, site, ui_url, web_cfg = build(cfg)
+    except FileNotFoundError as e:
+        _fatal(f"file not found: {e.filename}")
+    except yaml.YAMLError as e:
+        _fatal(f"{args.config} is not valid YAML: {e}")
+    except zoneinfo.ZoneInfoNotFoundError:
+        _fatal(f"unknown timezone {cfg.get('timezone')!r} (use a name like Asia/Kolkata)")
+    except (ValueError, KeyError, TypeError) as e:
+        _fatal(f"problem in {args.config}: {e}")
+    except ImportError as e:
+        if e.name:
+            _fatal(f"the tower driver needs a library that is not installed: {e.name}")
+        _fatal(f"the tower driver could not start (is this the right hardware?): {e}")
+    except OSError as e:
+        _fatal(f"could not open a device or file: {e}")
     log.info("loaded %d rules: %s", len(engine.rules), ", ".join(r.id for r in engine.rules))
     client = start_mqtt(cfg, engine)
 
@@ -100,7 +135,7 @@ def main() -> None:
     threading.Thread(target=ticker, daemon=True, name="ticker").start()
 
     server = uvicorn.Server(uvicorn.Config(
-        create_app(engine, tower, store, ui_url, site),
+        create_app(engine, tower, store, ui_url, site, web_cfg),
         host=args.host, port=args.port, log_level="warning",
     ))
 

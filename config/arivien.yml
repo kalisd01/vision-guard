@@ -52,10 +52,22 @@ notify:
     topic: ${NTFY_TOPIC:-}
     click_url: ${DASHBOARD_URL:-}
 
-# Raises a critical alert if Frigate stops reporting (all monitoring is down).
+# Raises a critical alert if Frigate stops reporting, or never reports at all
+# within startup_grace seconds of the broker connecting (all monitoring is down).
 frigate_offline:
   enabled: true
   trigger_after: 30
+  startup_grace: 60
+
+# Raises a critical alert if the engine loses the MQTT broker for 30 s.
+broker_link:
+  enabled: true
+  trigger_after: 30
+
+# Dashboard login. Leave the password empty to keep it open on the LAN.
+web:
+  username: admin
+  password: ${DASHBOARD_PASSWORD:-}
 
 # ---------------------------------------------------------------------------
 # Rules

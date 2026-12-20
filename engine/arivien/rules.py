@@ -150,10 +150,18 @@ def _human(seconds: float) -> str:
 
 
 def _int(payload: str) -> int | None:
+    """Parse an object count. Anything that isn't a sane count is ignored.
+
+    Frigate only ever sends small non-negative integers; "inf", "nan", huge or
+    negative numbers mean a broken or hostile publisher, never a real count.
+    """
     try:
-        return int(float(payload))
+        value = float(payload)
     except ValueError:
         return None
+    if value != value or value < 0 or value > 10_000:  # NaN, negative, absurd
+        return None
+    return int(value)
 
 
 @dataclass
@@ -243,9 +251,24 @@ class ClassificationRule(Rule):
 
 @dataclass
 class FrigateOfflineRule(Rule):
-    """Built-in health check: Frigate (and so all monitoring) is down."""
+    """Built-in health check: Frigate (and so all monitoring) is down.
+
+    Frigate keeps `frigate/available` retained on the broker, so a running
+    Frigate always answers as soon as we subscribe. If nothing has arrived
+    `startup_grace` seconds after the broker link came up, Frigate never
+    started (or uses another topic prefix), which is treated as offline.
+    """
 
     type: str = "system"
+    startup_grace: float = 60.0
+    watch_since: float | None = None  # set by the engine when the link is up
+
+    def raw(self, now: float, tz: dt.tzinfo | None) -> bool | None:
+        if self.last_value is None:
+            if self.watch_since is not None and now - self.watch_since >= self.startup_grace:
+                return True
+            return None
+        return self.condition()
 
     def topics(self, prefix: str) -> list[str]:
         return [f"{prefix}/available"]
@@ -259,7 +282,37 @@ class FrigateOfflineRule(Rule):
         return self.last_value != "online"
 
     def describe(self) -> str:
+        if self.last_value is None:
+            return "Frigate has not reported since startup: cameras are NOT being monitored"
         return "Frigate is offline: cameras are NOT being monitored"
+
+
+@dataclass
+class LinkRule(Rule):
+    """Built-in health check: the engine has lost the MQTT broker.
+
+    Without the broker no camera data arrives at all, so every other rule is
+    blind. The engine feeds this rule its connection state directly.
+    """
+
+    type: str = "system"
+
+    def topics(self, prefix: str) -> list[str]:
+        return []
+
+    def on_message(self, topic: str, payload: str, now: float) -> None:
+        pass
+
+    def set_connected(self, connected: bool, now: float) -> None:
+        self.last_value, self.last_value_at = ("connected" if connected else "disconnected"), now
+
+    def condition(self) -> bool | None:
+        if self.last_value is None:
+            return None
+        return self.last_value != "connected"
+
+    def describe(self) -> str:
+        return "Lost connection to the camera message broker: cameras are NOT being monitored"
 
 
 # --------------------------------------------------------------------------
@@ -324,6 +377,21 @@ def build_rule(cfg: dict[str, Any]) -> Rule:
     )
 
 
+def build_link_rule(cfg: dict[str, Any]) -> LinkRule:
+    return LinkRule(
+        id="broker_link",
+        name="Monitoring link lost",
+        camera=None,
+        severity="critical",
+        tower=bool(cfg.get("tower", True)),
+        notify=bool(cfg.get("notify", True)),
+        debouncer=Debouncer(
+            trigger_after=float(cfg.get("trigger_after", 30)),
+            clear_after=float(cfg.get("clear_after", 5)),
+        ),
+    )
+
+
 def build_offline_rule(cfg: dict[str, Any]) -> FrigateOfflineRule:
     return FrigateOfflineRule(
         id="frigate_offline",
@@ -336,4 +404,5 @@ def build_offline_rule(cfg: dict[str, Any]) -> FrigateOfflineRule:
             trigger_after=float(cfg.get("trigger_after", 30)),
             clear_after=float(cfg.get("clear_after", 5)),
         ),
+        startup_grace=float(cfg.get("startup_grace", 60)),
     )
