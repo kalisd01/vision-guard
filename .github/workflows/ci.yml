@@ -21,5 +21,7 @@ jobs:
           docker compose config -q
           docker compose -f docker-compose.yml -f compose.hailo.yml config -q
           docker compose -f docker-compose.yml -f compose.jetson.yml config -q
+          docker compose -f docker-compose.yml -f compose.hailo.yml -f compose.lanes.yml config -q
+          docker compose -f docker-compose.yml -f compose.jetson.yml -f compose.lanes.yml config -q
       - name: Engine image builds
         run: docker build -t arivien/engine:ci engine

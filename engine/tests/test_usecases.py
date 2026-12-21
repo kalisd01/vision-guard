@@ -319,3 +319,16 @@ def test_multi_lane_examples_have_lane_towers(name, lanes_expected, tmp_path):
     assert lanes_expected <= set(tower.towers)
     assert lanes_expected <= {t for r in engine.rules if r.type != "system" for t in r.towers}
     tower.close()
+
+
+@pytest.mark.parametrize("name", ["x');alert(1);('", "lane 1", "<b>", "", "a" * 41])
+def test_unsafe_tower_names_are_refused(name):
+    with pytest.raises(ValueError, match="tower name"):
+        build_towers({"towers": {name: {}}})
+
+
+def test_lane_test_button_keeps_tower_name_out_of_script(tmp_path):
+    client, _ = audit_client(tmp_path)
+    page = client.get("/").text
+    assert "data-tower=" in page
+    assert "test?name=${encodeURIComponent(n)}')" not in page  # the name is never put inside onclick code

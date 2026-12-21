@@ -1,0 +1,12 @@
+# Extra towers (lanes, bays, work cells) on a second USB relay board.
+# Use together with the base file and your board's file, for example:
+#   docker compose -f docker-compose.yml -f compose.hailo.yml -f compose.lanes.yml up -d
+# The lane towers in config/examples/{logistics,automobile,aerospace}.yml use it.
+services:
+  arivien:
+    environment:
+      LANE_TOWER_DRIVER: serial
+    devices:
+      - ${LANE_RELAY_PORT:-/dev/ttyUSB1}
+    group_add:
+      - "${DIALOUT_GID:-20}"   # `getent group dialout` on the box

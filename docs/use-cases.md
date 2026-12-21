@@ -46,6 +46,12 @@ rules:
 ```
 
 - Towers on the same USB relay board (same `port`) share it.
+- The lane towers in the examples sit on a second USB relay board
+  (`LANE_RELAY_PORT`, default `/dev/ttyUSB1`). Start with `compose.lanes.yml`
+  so the container can reach it:
+  `docker compose -f docker-compose.yml -f compose.hailo.yml -f compose.lanes.yml up -d`.
+  Without a second board, set `LANE_TOWER_DRIVER=mock` (lanes show on the
+  dashboard only) or wire the lanes to spare GPIO pins with `driver: gpio`.
 - A tower only needs the channels it has: `pins: { buzzer: 22 }` is a room chime.
 - "Monitoring link lost" and "Frigate offline" light **every** tower, because
   every lane is blind.

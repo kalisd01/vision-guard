@@ -1656,3 +1656,11 @@ def _(ctx, r):
     r.check("--check on a good file exits 0", p.returncode == 0, p.stderr[-300:])
     r.check("--check lists the lane towers", "towers: default, lane_1, lane_2" in p.stdout)
     r.log_excerpt = p.stdout[-900:]
+
+
+@case("U16", A_POSTER, "Script injection through a tower name",
+      ["Name a lane tower x');alert(1);('", "Start the engine"],
+      "Refused at startup with a plain message; the dashboard never sees the name.")
+def _(ctx, r):
+    config_error_case(ctx, r, "U16", raw="mqtt: {}\ntowers:\n  \"x');alert(1);('\": {}\nrules: []\n",
+                      expect_words=["tower name", "letters, digits"])

@@ -105,6 +105,13 @@ const time = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:"2-digit", m
 const dur = s => s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s/60)}m ${Math.round(s%60)}s` : `${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`;
 if (!$("frigate").getAttribute("href")) $("frigate").style.display = "none";
 
+// Lane Test buttons: the tower name travels in a data attribute, never inside
+// script text, so no name from the config can turn into code.
+document.addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-tower]");
+  if (b) post(`/api/tower/test?name=${encodeURIComponent(b.dataset.tower)}`);
+});
+
 async function post(url) {
   const r = await fetch(url, {method:"POST", headers:{"X-Arivien-Action":"1"}});
   if (!r.ok) alert(`Action failed (${r.status})`);
@@ -144,7 +151,7 @@ async function refresh() {
   $("lanes").innerHTML = extra.map(([n, t]) => `<div class="lane">
       <span class="dot red ${t.red ? "on" : ""}"></span><span class="dot green ${t.green ? "on" : ""}"></span>
       <b>${esc(n)}</b>${t.buzzer ? ` <span class="buzz on">BUZZER</span>` : ""}
-      <button onclick="post('/api/tower/test?name=${encodeURIComponent(n)}')">Test</button></div>`).join("");
+      <button data-tower="${esc(n)}">Test</button></div>`).join("");
 
   $("active").innerHTML = s.active.length === 0
     ? `<div class="allclear">All clear</div><div class="muted">${s.rules.length} rules watching</div>`

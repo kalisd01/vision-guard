@@ -152,6 +152,7 @@ Fleet OTA (e.g. a Watchtower/balena-style agent) is a later step.
 docker-compose.yml        Frigate + Mosquitto + engine (+ demo simulator)
 compose.hailo.yml         Pi 5 + AI HAT+ overrides (Hailo device, GPIO)
 compose.jetson.yml        Jetson overrides (TensorRT image, USB relay)
+compose.lanes.yml         Second USB relay board for lane / bay towers
 config/arivien.yml        Rules, tower, notifications
 config/examples/          Ready-made setups, one per industry poster
 config/frigate/config.yml Cameras, zones, detector, recording

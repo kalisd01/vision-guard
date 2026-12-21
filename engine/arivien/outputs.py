@@ -17,6 +17,7 @@ serial port.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Protocol
@@ -24,6 +25,7 @@ from typing import Any, Protocol
 log = logging.getLogger(__name__)
 
 CHANNELS = ("red", "green", "buzzer")
+TOWER_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
 
 class RelayDriver(Protocol):
@@ -265,6 +267,8 @@ def build_towers(cfg: dict[str, Any], clock=time.time) -> TowerGroup:
     for name, spec in extra.items():
         if name == "default":
             raise ValueError("'default' is the main tower; configure it under 'tower'")
+        if not TOWER_NAME.fullmatch(str(name)):
+            raise ValueError(f"tower name {str(name)!r}: use letters, digits, '_' or '-' (up to 40)")
         if not isinstance(spec, dict):
             raise ValueError(f"tower {name!r}: settings must be a mapping")
         specs[str(name)] = dict(spec)

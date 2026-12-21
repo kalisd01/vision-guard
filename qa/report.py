@@ -237,6 +237,20 @@ FIXES = [
                 "container from starting, no CI.",
          fix="Image pinned to a version, runs as user 1000 with group access to the relay device, single "
              "configurable GPIO device, GitHub Actions CI.", retest=["K01"]),
+    dict(title="A tower name could run script on the dashboard",
+         before="The new lane Test button put the tower name inside onclick code. encodeURIComponent does not "
+                "escape a quote, so a name like x');alert(1);(' from the config would run in the owner's browser.",
+         found="Crack-review, round 3 (reading the new lane panel)", level="Medium",
+         fix="The name now goes in a data attribute and one click handler reads it; tower names are limited to "
+             "letters, digits, '_' and '-' and anything else stops the engine with a plain message.",
+         retest=["U11", "U16"]),
+    dict(title="Lane towers on a second USB relay board could not start in Docker",
+         before="The example lane towers use /dev/ttyUSB1, but the compose files only passed the main relay port "
+                "into the container, so the engine stopped with 'could not open a device'.",
+         found="Crack-review, round 3 (Deployment area)", level="Medium",
+         fix="New compose.lanes.yml passes LANE_RELAY_PORT into the container (with the dialout group); "
+             "documented in docs/use-cases.md and checked by CI.",
+         retest=["U02", "U15"]),
 ]
 
 
