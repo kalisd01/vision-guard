@@ -43,6 +43,21 @@ business rules, timers, the shop-floor tower, and SME notifications.
 PPE detection (optional in the spec) needs a PPE-trained detector model, which
 isn't included yet.
 
+## Ready-made setups for ten industries
+
+`config/examples/` has one file per Arivien poster: campus, logistics, key &
+dispatch, warehouse, remote owner, retail, pharma, medical, automobile and
+aerospace. They use these features:
+
+- one tower per lane, bay or work cell (`towers:` and `tower: <name>` on a rule)
+- alerts sent to the right people (`notify: [whatsapp]`, `notify_to:`)
+- "fewer than N" checks (`min_count`)
+- an audit log download (**Download log (CSV)** on the dashboard)
+
+Check a file before installing it with `arivien-engine --config <file> --check`.
+See [docs/use-cases.md](docs/use-cases.md), including what the posters promise
+that the box does not do, such as recognising *who* a person is.
+
 ## Safety nets
 
 The box must never show "all clear" while it is actually blind. These checks
@@ -138,10 +153,11 @@ docker-compose.yml        Frigate + Mosquitto + engine (+ demo simulator)
 compose.hailo.yml         Pi 5 + AI HAT+ overrides (Hailo device, GPIO)
 compose.jetson.yml        Jetson overrides (TensorRT image, USB relay)
 config/arivien.yml        Rules, tower, notifications
+config/examples/          Ready-made setups, one per industry poster
 config/frigate/config.yml Cameras, zones, detector, recording
 engine/                   Arivien engine (Python 3.11+)
 tools/simulate.py         Fake Frigate MQTT traffic for demos and tests
-docs/                     Installer guide, wiring, WhatsApp setup
+docs/                     Installer guide, wiring, WhatsApp setup, use cases
 ```
 
 ## Engine development
@@ -154,8 +170,8 @@ cd engine && pip install -e ".[dev]" && pytest
 python -m arivien.app --config ../config/arivien.yml --port 8080
 ```
 
-API: `GET /api/status`, `GET /api/alerts`, `POST /api/alerts/{id}/ack`,
-`POST /api/ack`, `POST /api/tower/test`. POST requests must send the header
+API: `GET /api/status`, `GET /api/alerts`, `GET /api/alerts.csv` (audit log),
+`POST /api/alerts/{id}/ack`, `POST /api/ack`, `POST /api/tower/test[?name=lane_1]`. POST requests must send the header
 `X-Arivien-Action: 1`. Interactive docs are at `/api/docs`.
 
 ## User-level test suite

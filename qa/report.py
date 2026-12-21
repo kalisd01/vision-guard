@@ -131,10 +131,24 @@ def build(final, first, probe_before, fixes, envinfo):
             out.append(f"<tr><td>{E(c['id'])}</td><td class='small'>{E(bad[:220])}</td><td>{E(cause.get(c['id'], ''))}</td></tr>")
         out.append("</table>")
 
-    out.append("<h3>Round 2 (final)</h3><p>All 86 cases were run again on the fixed code. Two failed because of mistakes "
+    out.append("<h3>Round 2</h3><p>All 86 cases were run again on the fixed code. Two failed because of mistakes "
                "in the tests, not in the product: E07 reused round 1's alert database (it saw 4 history rows instead of 2), "
                "and G02 still looked for the ntfy title in the HTTP headers after the fix moved it into the address. "
-               "Both tests were corrected and run again; both pass. The results below are the final ones.</p>")
+               "Both tests were corrected and run again; both pass.</p>")
+
+    posters = [c for c in final if c["id"].startswith("U")]
+    if posters:
+        out.append('<h2 class="pb">Round 3: the ten industry posters</h2>')
+        out.append("<p>The ten Arivien posters (campus, logistics, key &amp; dispatch, warehouse, remote owner, retail, "
+                   "pharma, medical, automobile, aerospace) were checked one by one against the software. Every poster's "
+                   "three checks (wrong item, empty desk or station, restricted entry), the tower or buzzer, and the photo "
+                   "alerts on WhatsApp and phone already existed. These promises on the posters did not, so they were built:</p>")
+        out.append("<table><tr><th>Poster promise</th><th>What was missing</th><th>What was built</th></tr>" + "".join(
+            f"<tr><td>{E(a)}</td><td>{E(b)}</td><td>{E(c)}</td></tr>" for a, b, c in POSTER_GAPS) + "</table>")
+        out.append(f"<p>Then the whole suite ({len(final)} cases, including {len(posters)} new ones) was run again on the "
+                   "new code. Cases U01 to U10 start the engine with each poster's ready-made setup, cause every problem "
+                   "the poster lists through real camera messages, and check the dashboard, towers, phone messages and "
+                   "audit log, then fix the problems and check that everything clears. The results below are this final run.</p>")
 
     # ---- summary table
     out.append('<h2 class="pb">All cases at a glance (final run)</h2>')
@@ -223,6 +237,33 @@ FIXES = [
                 "container from starting, no CI.",
          fix="Image pinned to a version, runs as user 1000 with group access to the relay device, single "
              "configurable GPIO device, GitHub Actions CI.", retest=["K01"]),
+]
+
+
+POSTER_GAPS = [
+    ("Lane buzzer, Scales multi-lane (logistics), Multi-bay monitoring (aerospace), work cells (automobile)",
+     "Only one tower per box, so an error on lane 2 sounded the same buzzer as lane 1.",
+     "Named towers (towers: lane_1, lane_2 ...), each rule picks its tower(s); towers can share one USB relay board; "
+     "dashboard panel with every lane and a Test button each; system faults light every tower."),
+    ("Notifies leads / supervisors / admin; remote owner gets the after-hours log",
+     "Every alert went to every phone.",
+     "Per-rule routing: notify: [whatsapp, ntfy] picks channels, notify_to gives the rule its own WhatsApp numbers or "
+     "ntfy topic; a blank number falls back to the normal recipients."),
+    ("Instant audit trail (key & dispatch), After-hours access log (remote owner)",
+     "History was only visible as the last 100 rows on the dashboard.",
+     "Download log (CSV) button: every alert with start, end, duration, acknowledgement time, rule and camera; "
+     "local times; opens in Excel with Indian scripts; cells can't run as formulas."),
+    ("Missing packs (retail), Missing parts (aerospace, automobile), minimum crew",
+     "Absence only meant 'nobody there'.",
+     "min_count on absence rules ('fewer than 2 people in the cleanroom'), plus missing_item / missing_part states "
+     "in the tray models of the example setups."),
+    ("One box per industry, ready to install",
+     "Only one example configuration (a workshop).",
+     "config/examples/ with one file per poster (10), docs/use-cases.md, and arivien-engine --check to validate a file "
+     "before installing."),
+    ("Room chime (campus), Floor chime & light (retail), Desk buzzer (key & dispatch)",
+     "Already possible, but not shown anywhere.",
+     "Examples wire a buzzer-only or red+buzzer tower; documented."),
 ]
 
 

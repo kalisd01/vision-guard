@@ -74,3 +74,19 @@ class AlertStore:
         args.append(limit)
         with self.lock:
             return [dict(zip(COLUMNS, row)) for row in self.db.execute(sql, args)]
+
+    def export(self, since: float | None = None, until: float | None = None,
+               limit: int = 100_000) -> list[dict[str, Any]]:
+        """Alerts in time order for the audit log (oldest first)."""
+        sql = f"SELECT {', '.join(COLUMNS)} FROM alerts WHERE 1=1"
+        args: list[Any] = []
+        if since is not None:
+            sql += " AND started_at >= ?"
+            args.append(since)
+        if until is not None:
+            sql += " AND started_at < ?"
+            args.append(until)
+        sql += " ORDER BY started_at ASC, id ASC LIMIT ?"
+        args.append(limit)
+        with self.lock:
+            return [dict(zip(COLUMNS, row)) for row in self.db.execute(sql, args)]

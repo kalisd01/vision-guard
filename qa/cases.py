@@ -900,7 +900,7 @@ def _(ctx, r):
 def _(ctx, r):
     with start_online(ctx, "E05") as e:
         browser([{"goto": e.url}, {"wait": 1000}, {"click": "text=Test tower"}, {"wait": 3000}])
-        lines = [l.split("[tower:mock] ")[1] for l in e.log().splitlines() if "[tower:mock]" in l]
+        lines = [l.split("[tower:mock:default] ")[1] for l in e.log().splitlines() if "[tower:mock:default]" in l]
         r.check("red, green and buzzer switched", all(f"{c} -> ON" in lines for c in ["red", "buzzer"])
                 and any("green" in l for l in lines), lines[-8:])
         r.check("back to green afterwards", e.tower() == {"red": False, "green": True, "buzzer": False})
@@ -991,7 +991,7 @@ def _(ctx, r):
         st = e.status()
         r.check("alert not acknowledged", st["active"][0]["acked_at"] is None)
         r.check("buzzer still sounding", e.tower()["buzzer"] is True)
-        r.check("tower test not started", "[tower:mock] green -> ON" not in e.log()[before:])
+        r.check("tower test not started", "[tower:mock:default] green -> ON" not in e.log()[before:])
 
 
 @case("E12", A_UI, "Dashboard password", ["Set DASHBOARD_PASSWORD", "Open without, with wrong, with right login"],
@@ -1376,3 +1376,283 @@ def _(ctx, r):
                        capture_output=True, text=True)
     last = [l for l in p.stderr.strip().splitlines() if l.startswith(("Ran", "OK", "FAILED"))]
     r.check("all reviewer tests pass", p.returncode == 0, " / ".join(last))
+
+
+# =========================================================================
+# 10. The ten poster use cases (config/examples/*.yml), run end to end
+# =========================================================================
+A_POSTER = "10. Poster use cases, one box per industry"
+POSTERS = [
+    ("campus", "Campus: lab kit check, helpdesk watch, restricted lab entry, room chime, admin alerts"),
+    ("logistics", "Logistics: parcel sorting per chute, manifest bay, yard entry, lane buzzers"),
+    ("key-dispatch", "Key & dispatch: key hook check, dispatch desk, key locker access, audit trail"),
+    ("warehouse", "Warehouse: bin & carton check, dock presence, restricted racks, floor tower"),
+    ("remote-owner", "Remote owner: dispatch accuracy, shift coverage, after-hours access log"),
+    ("retail", "Retail: order packing, billing counter, stockroom entry, chime & light"),
+    ("pharma", "Pharma: vial & label tray, filling line presence, controlled area access"),
+    ("medical", "Medical: kit matching, triage desk, restricted room, no photos for privacy"),
+    ("automobile", "Automobile: component bins per cell, line station, press safety zone"),
+    ("aerospace", "Aerospace: fastener kits per bay, cleanroom minimum crew, hangar access"),
+]
+GROUP_NUMBERS = {"WHATSAPP_ADMIN": "919100000001", "WHATSAPP_LEADS": "919100000002",
+                 "WHATSAPP_OWNER": "919100000003", "WHATSAPP_SUPERVISORS": "919100000004",
+                 "WHATSAPP_QA": "919100000005", "WHATSAPP_SECURITY": "919100000006"}
+DEFAULT_NUMBER = "919000000000"
+
+
+def poster_cfg(name, example):
+    """The shipped example, pointed at the test broker and mocks, with short timers."""
+    import yaml
+    cfg = yaml.safe_load((ROOT / "config" / "examples" / f"{example}.yml").read_text())
+    base = base_cfg(name)
+    cfg["database"], cfg["mqtt"], cfg["frigate"] = base["database"], base["mqtt"], base["frigate"]
+    cfg["frigate_offline"], cfg["broker_link"] = base["frigate_offline"], base["broker_link"]
+    cfg["notify"]["cooldown_seconds"] = 0
+    cfg["notify"]["retry_delays"] = [1]
+    cfg["notify"]["whatsapp"]["api_base"] = f"http://127.0.0.1:{MOCK_PORT}"
+    cfg["notify"]["ntfy"]["server"] = f"http://127.0.0.1:{MOCK_PORT}"
+    schedules = {}
+    for rule in cfg["rules"]:
+        schedules[rule["id"]] = rule.pop("schedule", None)  # fire now, whatever the time of day
+        rule["trigger_after"], rule["clear_after"] = 1, 1
+    return cfg, schedules
+
+
+def poster_env(extra=None):
+    env = {**GROUP_NUMBERS, "WHATSAPP_TO": DEFAULT_NUMBER, "WHATSAPP_PHONE_NUMBER_ID": "1234",
+           "WHATSAPP_TOKEN": "T0K", "WEBHOOK_URL": f"http://127.0.0.1:{MOCK_PORT}/hook",
+           "NTFY_TOPIC": "", "NTFY_ADMIN_TOPIC": "campus-admins", "TOWER_DRIVER": "mock",
+           "LANE_TOWER_DRIVER": "mock", "DASHBOARD_PASSWORD": "", "SITE_NAME": "Branch - Pune"}
+    return {**env, **(extra or {})}
+
+
+def problem(rule):
+    """(topic, payload that breaks the rule, payload that fixes it)."""
+    if rule["type"] == "classification":
+        good = (rule.get("good_states") or ["ok"])[0]
+        return (f"frigate/{rule['camera']}/classification/{rule['model']}", rule["bad_states"][0], good)
+    topic = f"frigate/{rule['zone']}/{rule.get('object', 'person')}"
+    if rule["type"] == "absence":
+        need = int(rule.get("min_count", 1))
+        return topic, str(need - 1), str(need)
+    return topic, "1", "0"
+
+
+def run_poster(ctx, r, cid, example):
+    cfg, schedules = poster_cfg(cid, example)
+    rules = cfg["rules"]
+    with start_online(ctx, cid, cfg, env=poster_env()) as e:
+        st = e.status()
+        r.check(f"engine starts with the {example} setup: {len(rules)} rules + 2 health checks",
+                len(st["rules"]) == len(rules) + 2, [x["id"] for x in st["rules"]])
+        kinds = {x["type"] for x in rules}
+        r.check("all three checks present: wrong item, empty station, restricted entry",
+                kinds == {"classification", "absence", "restricted_zone"}, sorted(kinds))
+
+        # Break everything the poster promises to catch.
+        for rule in rules:
+            topic, bad, _ = problem(rule)
+            ctx.pub.pub(topic, bad)
+        ids = sorted(x["id"] for x in rules)
+        ok, _ = wait_until(lambda: e.active_ids() == ids, 8)
+        r.check(f"all {len(ids)} problems raise an alert", ok, e.active_ids())
+        st = e.status()
+        towers = st.get("towers", {})
+        for rule in rules:
+            names = rule.get("tower", True)
+            names = ["default"] if names is True else ([names] if isinstance(names, str) else names)
+            lit = all(towers.get(n, {}).get("red") for n in names)
+            r.check(f"{rule['id']}: its tower ({', '.join(names)}) shows the alarm", lit,
+                    {n: towers.get(n) for n in names})
+        msgs = {a["rule_id"]: a["message"] for a in st["active"]}
+        r.check("every alert has a readable message", all(msgs.get(i) for i in ids), msgs)
+
+        shot_path = shot(f"{cid}-{example}")
+        out = browser([{"goto": e.url}, {"wait": 2500}, {"eval": "document.body.innerText", "as": "t"},
+                       {"shot": shot_path, "full": True}])
+        r.evidence.append(shot_path)
+        page = out["values"].get("t", "")
+        r.check("dashboard shows every alert by name", all(x["name"] in page for x in rules),
+                [x["name"] for x in rules if x["name"] in page])
+        r.check("no errors in the dashboard page", not out["pageErrors"] and not out["console"],
+                out["pageErrors"] + out["console"])
+
+        # Phones and other systems.
+        wait_until(lambda: len([h for h in ctx.mock.webhooks() if h["event"] == "raised"]) >= len(ids), 8)
+        hooks = [h for h in ctx.mock.webhooks() if h["event"] == "raised"]
+        site = cfg["site_name"] if "${" not in cfg["site_name"] else "Branch - Pune"
+        r.check("webhook gets every alert with the site name", len(hooks) >= len(ids) and
+                all(site in h["text"] for h in hooks), [h["text"].splitlines()[0] for h in hooks])
+        routed = {x["id"]: x["notify_to"]["whatsapp"][0] for x in rules if x.get("notify_to", {}).get("whatsapp")}
+        wait_until(lambda: len(ctx.mock.find("/messages")) >= len(ids), 8)
+        sent = [json.loads(x["body"]) for x in ctx.mock.find("/messages")]
+        to_numbers = sorted({m["to"] for m in sent})
+        for rid, env_ref in routed.items():
+            var = env_ref.strip("${}").split(":-")[0]
+            r.check(f"{rid}: WhatsApp goes to its own group ({var})", GROUP_NUMBERS[var] in to_numbers, to_numbers)
+        if len(routed) < len(ids):
+            r.check("other rules go to the default WhatsApp number", DEFAULT_NUMBER in to_numbers, to_numbers)
+        if cfg["notify"]["attach_snapshot"] is False:
+            r.check("no camera photos taken or sent (privacy setting)", not ctx.mock.find("latest.jpg"))
+        else:
+            r.check("camera photo fetched for the alert", bool(ctx.mock.find("latest.jpg")))
+
+        # Fix everything: alerts clear and the towers go green.
+        for rule in rules:
+            topic, _, good = problem(rule)
+            ctx.pub.pub(topic, good)
+        ok, _ = wait_until(lambda: e.active_ids() == [], 8)
+        r.check("fixing the problems clears every alert", ok, e.active_ids())
+        towers = e.status().get("towers", {})
+        r.check("every tower back to green", all(t["green"] and not t["red"] for t in towers.values()), towers)
+
+        csv_text = e.api("GET", "/api/alerts.csv").content.decode("utf-8-sig")
+        r.check("audit log (CSV) lists every alert with a duration",
+                all(i in csv_text for i in ids) and csv_text.count("\n") >= len(ids) + 1,
+                f"{csv_text.count(chr(10)) - 1} rows")
+        timed = [k for k, v in schedules.items() if v]
+        if timed:
+            r.note("Schedules in the shipped file (switched off here so the test can run at any hour): " +
+                   "; ".join(f"{k}: {v[0]['start']}-{v[0]['end']}" for k, v in schedules.items() if v))
+        r.log_excerpt = "\n".join(l for l in tail(e, 40).splitlines() if "ALERT" in l or "tower:mock" in l)[-1500:]
+
+
+def _poster_case(example, cid):
+    def _(ctx, r):
+        run_poster(ctx, r, cid, example)
+    return _
+
+
+for _i, (_ex, _title) in enumerate(POSTERS, 1):
+    case(f"U{_i:02d}", A_POSTER, _title,
+         [f"Use config/examples/{_ex}.yml as shipped (timers shortened)",
+          "Cause each problem the poster lists through the camera messages",
+          "Look at the dashboard, towers, phone messages and audit log", "Fix the problems"],
+         "Each problem raises its alert, lights the right tower and reaches the right people; "
+         "fixing it clears everything and the audit log records it.")(_poster_case(_ex, f"U{_i:02d}"))
+
+
+@case("U11", A_POSTER, "Multi-lane: a misroute on chute 2 only sounds lane 2",
+      ["Logistics setup with lane towers", "Wrong parcel on chute 2 only", "Click Test on lane 1 in the dashboard"],
+      "Only lane 2 goes red and buzzes; lane 1 and the main tower stay green; lane test works by name.")
+def _(ctx, r):
+    cfg, _ = poster_cfg("U11", "logistics")
+    with start_online(ctx, "U11", cfg, env=poster_env()) as e:
+        ctx.pub.pub("frigate/chute2/classification/parcel_chute", "misrouted")
+        wait_until(lambda: e.active_ids() == ["chute_2_sort"], 6)
+        t = e.status()["towers"]
+        r.check("lane 2 red with buzzer", t["lane_2"]["red"] and t["lane_2"]["buzzer"], t["lane_2"])
+        r.check("lane 1 stays green", t["lane_1"]["green"] and not t["lane_1"]["red"], t["lane_1"])
+        r.check("main tower stays green", t["default"]["green"] and not t["default"]["red"], t["default"])
+        path = shot("U11-lanes")
+        out = browser([{"goto": e.url}, {"wait": 2500},
+                       {"eval": "document.querySelectorAll('#lanes .lane').length", "as": "lanes"},
+                       {"shot": path, "full": True},
+                       {"click": "#lanes .lane:first-child button"}, {"wait": 800}])
+        r.evidence.append(path)
+        r.check("dashboard shows a panel with both lanes", out["values"].get("lanes") == 2, out["values"])
+        ok, _ = wait_until(lambda: "[tower:mock:lane_1] red -> ON" in e.log(), 5)
+        r.check("clicking Test on lane 1 cycles lane 1's relays", ok)
+        r.check("no error dialogs", out["dialogs"] == [], out["dialogs"])
+
+
+@case("U12", A_POSTER, "Leads and supervisors get their own alerts",
+      ["Two rules: one with notify_to supervisors, one without", "Raise both"],
+      "Supervisor rule goes only to the supervisors' numbers; the other goes to the owner.")
+def _(ctx, r):
+    cfg = base_cfg("U12")
+    cfg["notify"] = {"cooldown_seconds": 0, "notify_on_clear": False, "retry_delays": [1],
+                     "whatsapp": {"phone_number_id": "1234", "token": "T0K", "to": ["919000000000"],
+                                  "mode": "text", "api_base": f"http://127.0.0.1:{MOCK_PORT}"},
+                     "ntfy": {"server": f"http://127.0.0.1:{MOCK_PORT}", "topic": "everyone"}}
+    cfg["notify"]["webhook"] = {"url": f"http://127.0.0.1:{MOCK_PORT}/hook"}
+    cfg["rules"][1]["notify_to"] = {"whatsapp": ["919100000004", "919100000014"], "ntfy": "supervisors"}
+    cfg["rules"][2]["notify"] = ["whatsapp"]
+    with start_online(ctx, "U12", cfg) as e:
+        ctx.pub.pub(ZONE, "0"); ctx.pub.pub(STOCK, "1")
+        wait_until(lambda: len(e.active_ids()) == 2, 8)
+        wait_until(lambda: len(ctx.mock.find("/messages")) >= 3, 8)
+        time.sleep(1)
+        sent = [json.loads(x["body"]) for x in ctx.mock.find("/messages")]
+        by_rule = {}
+        for m in sent:
+            cap = m.get("image", {}).get("caption") or m.get("text", {}).get("body", "")
+            key = "absence" if "unmanned" in cap else "stock"
+            by_rule.setdefault(key, set()).add(m["to"])
+        r.check("absence alert to both supervisors only", by_rule.get("absence") == {"919100000004", "919100000014"},
+                by_rule.get("absence"))
+        r.check("stockroom alert to the owner only", by_rule.get("stock") == {"919000000000"}, by_rule.get("stock"))
+        r.check("absence push goes to the 'supervisors' topic", bool(ctx.mock.find("/supervisors")))
+        r.check("stockroom alert skips push and webhook (rule asked for WhatsApp only)",
+                not [h for h in ctx.mock.webhooks() if h["alert"]["rule_id"] == "stockroom_entry"]
+                and not any("Stockroom" in (x["path"] + x["body"].decode(errors="ignore"))
+                            for x in ctx.mock.find("/everyone")))
+
+
+@case("U13", A_POSTER, "Audit trail download",
+      ["Raise, acknowledge and clear 3 alerts", "Click 'Download log (CSV)' on the dashboard", "Open it as a spreadsheet"],
+      "A CSV with one row per alert: start, end, duration, when it was acknowledged, rule, camera and message.")
+def _(ctx, r):
+    import csv as _csv
+    import io as _io
+    with start_online(ctx, "U13") as e:
+        for i in range(3):
+            ctx.pub.pub(STOCK, "1"); wait_until(lambda: e.active_ids(), 5)
+            e.api("POST", "/api/ack", headers={"X-Arivien-Action": "1"})
+            ctx.pub.pub(STOCK, "0"); wait_until(lambda: not e.active_ids(), 6)
+        path = shot("U13-csv")
+        out = browser([{"goto": e.url}, {"wait": 2000},
+                       {"eval": "document.querySelector('#csv').getAttribute('href')", "as": "href"},
+                       {"shot": path}])
+        r.evidence.append(path)
+        r.check("dashboard has a 'Download log (CSV)' button", out["values"].get("href") == "/api/alerts.csv")
+        resp = e.api("GET", "/api/alerts.csv")
+        r.check("download is a CSV file attachment", resp.headers.get("content-type", "").startswith("text/csv")
+                and "attachment" in resp.headers.get("content-disposition", ""), dict(resp.headers))
+        rows = list(_csv.DictReader(_io.StringIO(resp.content.decode("utf-8-sig"))))
+        r.check("3 rows, one per alert", len(rows) == 3, len(rows))
+        r.check("each row has start, end, duration and acknowledgement time",
+                all(x["started"] and x["ended"] and x["duration_seconds"] and x["acknowledged"] for x in rows), rows[:1])
+        r.check("times are local (+05:30)", all(x["started"].endswith("+05:30") for x in rows))
+        r.log_excerpt = resp.content.decode("utf-8-sig")[:600]
+
+
+@case("U14", A_POSTER, "Minimum crew: fewer than 2 people in the cleanroom",
+      ["Absence rule with min_count 2", "2 people, then 1, then 2 again"],
+      "Alert only while fewer than 2 people are there, with a message saying how many.")
+def _(ctx, r):
+    cfg = base_cfg("U14")
+    cfg["rules"] = [{"id": "crew", "name": "Cleanroom crew below minimum", "type": "absence",
+                     "zone": "cleanroom", "min_count": 2, "trigger_after": 2, "clear_after": 1}]
+    with start_online(ctx, "U14", cfg) as e:
+        ctx.pub.pub("frigate/cleanroom/person", "2"); time.sleep(3)
+        r.check("2 people: no alert", e.active_ids() == [])
+        ctx.pub.pub("frigate/cleanroom/person", "1")
+        ok, _ = wait_until(lambda: e.active_ids() == ["crew"], 5)
+        r.check("1 person: alert after 2 s", ok)
+        msg = e.status()["active"][0]["message"] if ok else ""
+        r.check("message says 'Only 1 of 2 expected'", "Only 1 of 2" in msg, msg)
+        ctx.pub.pub("frigate/cleanroom/person", "2")
+        r.check("back to 2: alert clears", wait_until(lambda: e.active_ids() == [], 5)[0])
+
+
+@case("U15", A_POSTER, "Installer mistakes in the new settings",
+      ["Rule names a tower that does not exist", "Unknown notify channel", "Two towers on one GPIO pin",
+       "Run the engine's --check on a good file"],
+      "Each mistake stops the engine with one plain sentence; --check prints the rules and towers.")
+def _(ctx, r):
+    config_error_case(ctx, r, "U15a", raw="mqtt: {}\nrules:\n  - {id: a, type: absence, zone: z, tower: lane_9}\n",
+                      expect_words=["lane_9"])
+    config_error_case(ctx, r, "U15b", raw="mqtt: {}\nrules:\n  - {id: a, type: absence, zone: z, notify: [sms]}\n",
+                      expect_words=["sms"])
+    config_error_case(ctx, r, "U15c", raw="mqtt: {}\ntower: {driver: gpio, pins: {red: 17}}\n"
+                      "towers: {lane_1: {driver: gpio, pins: {red: 17}}}\nrules: []\n", expect_words=["GPIO pin 17"])
+    cfg, _ = poster_cfg("U15d", "logistics")
+    import yaml
+    path = OUT / "cfg" / "U15d.yml"
+    path.write_text(yaml.safe_dump(cfg))
+    p = subprocess.run([sys.executable, "-m", "arivien.app", "--config", str(path), "--check", "--log-level", "ERROR"],
+                       cwd=ROOT / "engine", capture_output=True, text=True, env={**os.environ, **poster_env()})
+    r.check("--check on a good file exits 0", p.returncode == 0, p.stderr[-300:])
+    r.check("--check lists the lane towers", "towers: default, lane_1, lane_2" in p.stdout)
+    r.log_excerpt = p.stdout[-900:]

@@ -107,10 +107,17 @@ class Rule:
     name: str
     camera: str | None
     severity: str  # "critical" | "warning" | "info"
-    tower: bool  # drive the red light / buzzer
+    tower: bool  # drive a red light / buzzer
     notify: bool  # send webhook / WhatsApp / push
     debouncer: Debouncer
     schedule: list[Window] = field(default_factory=list)
+    # Which named towers this rule drives (one per lane or bay); "default" is
+    # the box's main tower.
+    towers: list[str] = field(default_factory=lambda: ["default"])
+    # Which notification channels to use (None = all configured ones) and
+    # per-rule recipients, e.g. {"whatsapp": ["91..."], "ntfy": "supervisors"}.
+    notify_channels: list[str] | None = None
+    notify_to: dict[str, Any] = field(default_factory=dict)
     type: str = "base"
     last_value: Any = None
     last_value_at: float | None = None
@@ -187,15 +194,25 @@ class ZoneCountRule(Rule):
 
 @dataclass
 class AbsenceRule(ZoneCountRule):
-    """Station absence: nobody in the workstation zone for too long."""
+    """Station absence: fewer than `min_count` objects in the zone for too long.
+
+    With the default `min_count: 1` this is "nobody at the desk". A higher
+    value covers "fewer than 2 operators on the line" or "fewer than 4 crates
+    on the outbound lane".
+    """
 
     type: str = "absence"
+    min_count: int = 1
 
     def condition(self) -> bool | None:
-        return None if self.last_value is None else self.last_value == 0
+        return None if self.last_value is None else self.last_value < self.min_count
 
     def describe(self) -> str:
-        return f"No {self.object} at '{self.zone}' for over {_human(self.debouncer.trigger_after)}"
+        if self.min_count <= 1:
+            return f"No {self.object} at '{self.zone}' for over {_human(self.debouncer.trigger_after)}"
+        things = "people" if self.object == "person" else f"{self.object}s"
+        return (f"Only {self.last_value} of {self.min_count} expected {things} at "
+                f"'{self.zone}' for over {_human(self.debouncer.trigger_after)}")
 
 
 @dataclass
@@ -346,15 +363,20 @@ def build_rule(cfg: dict[str, Any]) -> Rule:
         trigger_after=float(cfg.get("trigger_after", trig_default)),
         clear_after=float(cfg.get("clear_after", clear_default)),
     )
+    towers = _towers(rid, cfg.get("tower", True))
+    notify, channels = _notify(rid, cfg.get("notify", True))
     common = dict(
         id=rid,
         name=cfg.get("name", rid),
         camera=cfg.get("camera"),
         severity=cfg.get("severity", "warning"),
-        tower=bool(cfg.get("tower", True)),
-        notify=bool(cfg.get("notify", True)),
+        tower=bool(towers),
+        notify=notify,
         debouncer=debouncer,
         schedule=parse_schedule(cfg.get("schedule")),
+        towers=towers,
+        notify_channels=channels,
+        notify_to=_notify_to(rid, cfg.get("notify_to")),
     )
 
     if rtype in ("absence", "restricted_zone"):
@@ -363,6 +385,10 @@ def build_rule(cfg: dict[str, Any]) -> Rule:
         extra: dict[str, Any] = dict(zone=cfg["zone"], object=cfg.get("object", "person"))
         if rtype == "restricted_zone":
             extra["max_count"] = int(cfg.get("max_count", 0))
+        else:
+            extra["min_count"] = int(cfg.get("min_count", 1))
+            if extra["min_count"] < 1:
+                raise ValueError(f"rule {rid!r}: 'min_count' must be 1 or more")
         return RULE_TYPES[rtype](**common, **extra)
 
     # classification
@@ -375,6 +401,62 @@ def build_rule(cfg: dict[str, Any]) -> Rule:
         bad_states=list(cfg["bad_states"]),
         good_states=list(cfg.get("good_states", [])),
     )
+
+
+NOTIFY_CHANNELS = ("webhook", "whatsapp", "ntfy")
+
+
+def _towers(rid: str, value: Any) -> list[str]:
+    """`tower: true` (main tower), `false` (none), a name, or a list of names."""
+    if value is True or value is None:
+        return ["default"]
+    if value is False:
+        return []
+    names = [value] if isinstance(value, str) else value
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        raise ValueError(f"rule {rid!r}: 'tower' must be true, false, a tower name or a list of names")
+    return list(dict.fromkeys(names))
+
+
+def _notify(rid: str, value: Any) -> tuple[bool, list[str] | None]:
+    """`notify: true` (all channels), `false` (none) or a list of channel names."""
+    if value is True or value is None:
+        return True, None
+    if value is False:
+        return False, None
+    names = [value] if isinstance(value, str) else value
+    if not isinstance(names, list):
+        raise ValueError(f"rule {rid!r}: 'notify' must be true, false or a list of channels")
+    bad = [n for n in names if n not in NOTIFY_CHANNELS]
+    if bad:
+        raise ValueError(f"rule {rid!r}: unknown notify channel {bad[0]!r} (use {', '.join(NOTIFY_CHANNELS)})")
+    return bool(names), list(names)
+
+
+def _notify_to(rid: str, value: Any) -> dict[str, Any]:
+    """Per-rule recipients: whatsapp numbers and/or an ntfy topic."""
+    if not value:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"rule {rid!r}: 'notify_to' must map channel -> recipients")
+    out: dict[str, Any] = {}
+    for key, v in value.items():
+        # Blank entries (an unset ${VAR:-} in the config) fall back to the
+        # channel's normal recipients instead of silencing the rule.
+        if key == "whatsapp":
+            nums = [str(n).strip() for n in (v if isinstance(v, list) else [v]) if n is not None]
+            nums = [n for n in nums if n]
+            if nums:
+                out["whatsapp"] = nums
+        elif key == "ntfy":
+            topic = "" if v is None else str(v).strip()
+            if "/" in topic or " " in topic:
+                raise ValueError(f"rule {rid!r}: notify_to.ntfy must be a single topic name")
+            if topic:
+                out["ntfy"] = topic
+        else:
+            raise ValueError(f"rule {rid!r}: notify_to supports whatsapp and ntfy, not {key!r}")
+    return out
 
 
 def build_link_rule(cfg: dict[str, Any]) -> LinkRule:

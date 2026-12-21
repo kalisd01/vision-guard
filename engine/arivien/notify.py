@@ -24,7 +24,9 @@ def _fmt_time(ts: float, tz: dt.tzinfo | None) -> str:
 
 
 class Channel:
-    def send(self, event: str, alert: dict[str, Any], text: str, snapshot: bytes | None) -> None:
+    def send(self, event: str, alert: dict[str, Any], text: str, snapshot: bytes | None,
+             to: Any = None) -> None:
+        """`to` overrides the channel's configured recipients for one alert."""
         raise NotImplementedError
 
 
@@ -35,7 +37,7 @@ class WebhookChannel(Channel):
         self.include_snapshot = bool(cfg.get("include_snapshot", False))
         self.http = http
 
-    def send(self, event, alert, text, snapshot):
+    def send(self, event, alert, text, snapshot, to=None):
         body: dict[str, Any] = {"event": event, "text": text, "alert": alert}
         if self.include_snapshot and snapshot:
             body["snapshot_jpeg_base64"] = base64.b64encode(snapshot).decode()
@@ -75,7 +77,7 @@ class WhatsAppChannel(Channel):
         r.raise_for_status()
         return r.json()["id"]
 
-    def send(self, event, alert, text, snapshot):
+    def send(self, event, alert, text, snapshot, to=None):
         if self.mode == "template":
             params = [alert["rule_name"], alert["message"], _fmt_time(alert["started_at"], self.tz)]
             if event == "cleared":
@@ -97,7 +99,8 @@ class WhatsAppChannel(Channel):
 
         # On a retry of the same alert, send only to numbers that failed before.
         key = (event, alert["rule_id"], alert["started_at"])
-        targets = self._retry_to if getattr(self, "_retry_key", None) == key else self.to
+        recipients = [str(n) for n in to] if to else self.to
+        targets = self._retry_to if getattr(self, "_retry_key", None) == key else recipients
         temporary = []
         for number in targets:
             payload = {"messaging_product": "whatsapp", "to": str(number), **msg}
@@ -116,12 +119,14 @@ class NtfyChannel(Channel):
     """Push notifications through ntfy (self-hosted or ntfy.sh)."""
 
     def __init__(self, cfg: dict[str, Any], http: httpx.Client) -> None:
-        self.url = f"{cfg.get('server', 'https://ntfy.sh').rstrip('/')}/{cfg['topic']}"
+        self.server = cfg.get("server", "https://ntfy.sh").rstrip("/")
+        self.url = f"{self.server}/{cfg['topic']}"
         self.token = cfg.get("token")
         self.click = cfg.get("click_url")
         self.http = http
 
-    def send(self, event, alert, text, snapshot):
+    def send(self, event, alert, text, snapshot, to=None):
+        url = f"{self.server}/{to}" if to else self.url
         # Title, message and tags go in the URL query, not in HTTP headers:
         # headers must be plain ASCII, so an emoji or a Hindi/Telugu rule name
         # there makes every push fail. ntfy reads the same fields from the query.
@@ -135,9 +140,9 @@ class NtfyChannel(Channel):
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         if snapshot and event == "raised":
             params.update({"filename": "snapshot.jpg", "message": text})
-            self.http.put(self.url, params=params, content=snapshot, headers=headers).raise_for_status()
+            self.http.put(url, params=params, content=snapshot, headers=headers).raise_for_status()
         else:
-            self.http.post(self.url, params=params, content=text.encode(), headers=headers).raise_for_status()
+            self.http.post(url, params=params, content=text.encode(), headers=headers).raise_for_status()
 
 
 class Notifier:
@@ -179,7 +184,7 @@ class Notifier:
             self.suppressed.add((alert.rule_id, alert.started_at))
             return
         self.last_sent[rule.id] = now
-        self._enqueue("raised", alert)
+        self._enqueue("raised", alert, rule)
 
     def alert_cleared(self, alert, rule) -> None:
         if not rule.notify or not self.channels or not self.notify_on_clear:
@@ -188,11 +193,17 @@ class Notifier:
         if key in self.suppressed:  # never told anyone it started
             self.suppressed.discard(key)
             return
-        self._enqueue("cleared", alert)
+        self._enqueue("cleared", alert, rule)
 
-    def _enqueue(self, event: str, alert) -> None:
+    def _enqueue(self, event: str, alert, rule=None) -> None:
+        # Which channels and recipients this rule's alerts go to: e.g. line
+        # alerts to the shift supervisors, after-hours entry to the owner.
+        route = {
+            "channels": getattr(rule, "notify_channels", None),
+            "to": dict(getattr(rule, "notify_to", None) or {}),
+        }
         try:
-            self.q.put_nowait((event, alert.to_dict()))
+            self.q.put_nowait((event, alert.to_dict(), route))
         except queue.Full:
             log.error("notification queue full; dropping %s for %s", event, alert.rule_id)
 
@@ -222,12 +233,18 @@ class Notifier:
         other channels or later alerts on fast channels.
         """
         while True:
-            event, alert = self.q.get()
+            event, alert, route = self.q.get()
+            wanted = route.get("channels")
+            channels = [(n, c) for n, c in self.channels if wanted is None or n in wanted]
+            if not channels:
+                log.warning("no configured channel for %s (rule asks for %s)", alert["rule_id"], wanted)
+                continue
             text = self._text(event, alert)
             snapshot = self._snapshot(alert["camera"]) if event == "raised" else None
-            for name, ch in list(self.channels):
+            for name, ch in channels:
+                to = route.get("to", {}).get(name)
                 try:
-                    self._channel_queue(name, ch).put_nowait((event, alert, text, snapshot))
+                    self._channel_queue(name, ch).put_nowait((event, alert, text, snapshot, to))
                 except queue.Full:
                     log.error("%s queue full; dropping %s for %s", name, event, alert["rule_id"])
 
@@ -242,10 +259,13 @@ class Notifier:
 
     def _channel_worker(self, name: str, ch: Channel, q: queue.Queue) -> None:
         while True:
-            event, alert, text, snapshot = q.get()
+            event, alert, text, snapshot, to = q.get()
             for attempt in range(len(self.retry_delays) + 1):
                 try:
-                    ch.send(event, alert, text, snapshot)
+                    if to:
+                        ch.send(event, alert, text, snapshot, to=to)
+                    else:
+                        ch.send(event, alert, text, snapshot)
                     if attempt:
                         log.info("%s notification delivered on retry %d", name, attempt)
                     break

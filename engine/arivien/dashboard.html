@@ -47,6 +47,14 @@
   .bar { height:4px; background:#23262a; border-radius:2px; margin-top:4px; width:120px; }
   .bar > div { height:100%; background:var(--amber); border-radius:2px; }
   .conn { font-size:12px; }
+  .lanes { display:flex; flex-wrap:wrap; gap:10px; }
+  .lane { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; }
+  .lane .dot { width:16px; height:16px; border-radius:50%; background:#2a2d31; }
+  .lane .dot.red.on { background:var(--red); box-shadow:0 0 10px var(--red); }
+  .lane .dot.green.on { background:var(--green); }
+  .lane button { padding:3px 8px; font-size:12px; }
+  .h2row { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .h2row h2 { margin:0; flex:1; }
   @media (max-width:640px) { .top { grid-template-columns:1fr; } .hide-sm { display:none; } }
 </style>
 </head>
@@ -71,6 +79,10 @@
       <div id="active"></div>
     </div>
   </section>
+  <section id="lanes-section" style="display:none">
+    <h2>Lanes, bays &amp; rooms</h2>
+    <div class="lanes" id="lanes"></div>
+  </section>
   <section>
     <h2>Rules</h2>
     <table>
@@ -79,7 +91,7 @@
     </table>
   </section>
   <section>
-    <h2>Recent alerts</h2>
+    <div class="h2row"><h2>Recent alerts</h2><a class="btn" id="csv" href="/api/alerts.csv" download>Download log (CSV)</a></div>
     <table>
       <thead><tr><th>Started</th><th>Rule</th><th class="hide-sm">Message</th><th>Duration</th></tr></thead>
       <tbody id="history"></tbody>
@@ -126,6 +138,13 @@ async function refresh() {
   $("lamp-green").classList.toggle("on", s.tower.green);
   $("buzz").classList.toggle("on", s.tower.buzzer);
   $("buzz").textContent = s.tower.buzzer ? "BUZZER ON" : "buzzer off";
+
+  const extra = Object.entries(s.towers || {}).filter(([n]) => n !== "default");
+  $("lanes-section").style.display = extra.length ? "" : "none";
+  $("lanes").innerHTML = extra.map(([n, t]) => `<div class="lane">
+      <span class="dot red ${t.red ? "on" : ""}"></span><span class="dot green ${t.green ? "on" : ""}"></span>
+      <b>${esc(n)}</b>${t.buzzer ? ` <span class="buzz on">BUZZER</span>` : ""}
+      <button onclick="post('/api/tower/test?name=${encodeURIComponent(n)}')">Test</button></div>`).join("");
 
   $("active").innerHTML = s.active.length === 0
     ? `<div class="allclear">All clear</div><div class="muted">${s.rules.length} rules watching</div>`

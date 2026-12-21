@@ -17,7 +17,7 @@ import yaml
 from . import config as config_mod
 from .engine import Engine
 from .notify import Notifier
-from .outputs import TowerController, make_driver
+from .outputs import build_towers
 from .rules import build_link_rule, build_offline_rule, build_rule
 from .store import AlertStore
 from .web import create_app
@@ -36,11 +36,22 @@ def build(cfg: dict):
     if link_cfg.get("enabled", True):
         rules.append(build_link_rule(link_cfg))
 
-    tower_cfg = cfg.get("tower", {})
-    tower = TowerController(make_driver(tower_cfg), buzzer_seconds=float(tower_cfg.get("buzzer_seconds", 5)))
+    _check_towers(cfg, rules)
+    tower = build_towers(cfg)
+    # Losing Frigate or the broker blinds every lane, so system alerts light
+    # every tower, not only the main one.
+    for r in rules:
+        if r.type == "system" and r.tower:
+            r.towers = list(tower.towers)
     store = AlertStore(cfg.get("database", "/data/arivien.db"))
     frigate = cfg.get("frigate", {})
     notifier = Notifier(cfg.get("notify", {}), frigate.get("api_url"), tz, site)
+    configured = {n for n, _ in notifier.channels}
+    for r in rules:
+        missing = sorted(set(r.notify_channels or []) - configured)
+        if missing:
+            log.warning("rule %s wants %s but that channel is not set up under 'notify'",
+                        r.id, ", ".join(missing))
 
     # Order matters: the store assigns alert ids that the others display.
     engine = Engine(
@@ -50,6 +61,14 @@ def build(cfg: dict):
         sinks=[store, tower, notifier],
     )
     return engine, tower, store, site, frigate.get("ui_url"), cfg.get("web", {})
+
+
+def _check_towers(cfg: dict, rules) -> None:
+    names = {"default", *map(str, (cfg.get("towers") or {}))}
+    for r in rules:
+        for t in r.towers:
+            if t not in names:
+                raise ValueError(f"rule {r.id!r}: tower {t!r} is not configured under 'towers'")
 
 
 def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
@@ -103,6 +122,8 @@ def main() -> None:
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--log-level", default="INFO")
+    p.add_argument("--check", action="store_true",
+                   help="validate the config, print the rules and towers, then exit")
     args = p.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
@@ -124,6 +145,15 @@ def main() -> None:
     except OSError as e:
         _fatal(f"could not open a device or file: {e}")
     log.info("loaded %d rules: %s", len(engine.rules), ", ".join(r.id for r in engine.rules))
+    if args.check:
+        print(f"Config OK: {args.config} ({site})")
+        for r in engine.rules:
+            where = r.camera or "-"
+            print(f"  {r.id:<22} {r.type:<15} camera={where:<12} towers={','.join(r.towers) or 'none'}"
+                  f"  notify={'off' if not r.notify else ','.join(r.notify_channels or ['all'])}")
+        print(f"  towers: {', '.join(tower.towers)}")
+        tower.close()
+        return
     client = start_mqtt(cfg, engine)
 
     stop = threading.Event()
