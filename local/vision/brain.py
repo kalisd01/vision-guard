@@ -94,6 +94,31 @@ class Clip:
         return (names[i], float(p[i])) if p[i] >= 0.6 else None
 
 
+def end_with_us(proc):
+    """Windows only: make proc stop when this program stops for any reason,
+    even when its window is simply closed, so it never lingers unseen."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", w.DWORD), ("sizes", ctypes.c_size_t * 2),
+                    ("active", w.DWORD), ("affinity", ctypes.c_size_t), ("priority", w.DWORD * 2),
+                    ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = w.HANDLE
+    k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+    k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    job, limits = k.CreateJobObjectW(None, None), Limits()
+    limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (k.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and k.AssignProcessToJobObject(job, int(proc._handle))):
+        print("[vision] could not tie MiniCPM-V to this window", ctypes.get_last_error(), flush=True)
+    proc.job = job  # Windows closes this handle, and so the job, when we exit
+
+
 class MiniCPM:
     """MiniCPM-V 4.7 1B (Apache-2.0) in its own local llama.cpp process. It
     describes pictures and answers questions about them."""
@@ -109,6 +134,7 @@ class MiniCPM:
              "--host", "127.0.0.1", "--port", str(port), "-ngl", "99", "-c", "4096", "-np", "1"],
             stdout=self.log, stderr=self.log, env={**os.environ, "LLAMA_API_KEY": self.key},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        end_with_us(self.proc)
         atexit.register(self.proc.terminate)
         self.warm = False
         threading.Thread(target=self.warm_up, daemon=True).start()

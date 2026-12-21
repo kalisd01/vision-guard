@@ -22,7 +22,7 @@ fi
 printf 'listener 1883 127.0.0.1\nallow_anonymous true\npersistence false\n' > "$RUN/mosquitto.conf"
 
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
-trap 'exit 0' INT TERM
+trap 'exit 0' INT TERM HUP
 
 LD_LIBRARY_PATH="$(find "$RUN/broker" -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)" \
   "$RUN/broker/usr/sbin/mosquitto" -c "$RUN/mosquitto.conf" &
