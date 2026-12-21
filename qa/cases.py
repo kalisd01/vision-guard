@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from infra import (BROKER_PORT, ENGINE_PORT, EVID, MOCK_PORT, MQTT_PASS, MQTT_USER, OUT, QA, ROOT,
+from infra import (BROKER_PORT, ENGINE_BIN, ENGINE_PORT, EVID, MOCK_PORT, MQTT_PASS, MQTT_USER, OUT, QA, ROOT,
                    Engine, Pub, base_cfg, browser, port_open, wait_until)
 from registry import Result, case
 
@@ -1154,29 +1155,31 @@ def _(ctx, r):
 
 
 @case("F03", A_HW, "Raspberry Pi GPIO relay pins (simulated pins)",
-      ["GPIO driver with gpiozero's mock pins, active-low board", "Alert, then clear"],
+      ["GPIO driver with the engine's mock pins (ARIVIEN_GPIO_PIN_FACTORY=mock), active-low board",
+       "Start, raise an alert, clear it"],
       "Pins 17/27/22 follow red/green/buzzer, inverted for an active-low board.")
 def _(ctx, r):
-    from gpiozero import Device
-    from gpiozero.pins.mock import MockFactory
-    sys.path.insert(0, str(ROOT / "engine"))
-    from arivien.outputs import GpioDriver, TowerController
-    Device.pin_factory = MockFactory()
-    drv = GpioDriver({"pins": {"red": 17, "green": 27, "buzzer": 22}, "active_high": False})
-    t = TowerController(drv, buzzer_seconds=0)
-    pin = lambda n: Device.pin_factory.pin(n).state
-    r.check("idle: green relay energised (pin 27 low), red off (pin 17 high)", pin(27) == 0 and pin(17) == 1,
-            (pin(17), pin(27), pin(22)))
+    cfg = base_cfg("F03"); cfg["tower"] = {"driver": "gpio", "pins": {"red": 17, "green": 27, "buzzer": 22},
+                                           "active_high": False, "buzzer_seconds": 0}
+    with Engine("F03", cfg, env={"ARIVIEN_GPIO_PIN_FACTORY": "mock"}) as e:
+        ctx.pub.pub(AVAIL, "online", retain=True)
 
-    class Rl: id, tower = "x", True
-
-    class Al: acked_at = None
-    t.alert_raised(Al(), Rl())
-    r.check("alert: red + buzzer energised (17, 22 low), green off", (pin(17), pin(27), pin(22)) == (0, 1, 0),
-            (pin(17), pin(27), pin(22)))
-    t.alert_cleared(Al(), Rl())
-    r.check("clear: back to green only", (pin(17), pin(27), pin(22)) == (1, 0, 1))
-    t.close()
+        def pins():
+            level = {}
+            for line in e.log().splitlines():
+                if "[gpio:mock] pin " in line:
+                    rest = line.split("[gpio:mock] pin ")[1]          # "17 (red) -> low"
+                    level[int(rest.split()[0])] = 0 if rest.endswith("low") else 1
+            return level.get(17), level.get(27), level.get(22)
+        p = pins()
+        r.check("idle: green relay energised (pin 27 low), red off (pin 17 high)", p[1] == 0 and p[0] == 1, p)
+        ctx.pub.pub(STOCK, "1")
+        ok, _ = wait_until(lambda: pins() == (0, 1, 0), 4)
+        r.check("alert: red + buzzer energised (17, 22 low), green off", ok, pins())
+        ctx.pub.pub(STOCK, "0")
+        ok, _ = wait_until(lambda: pins() == (1, 0, 1), 5)
+        r.check("clear: back to green only", ok, pins())
+        r.log_excerpt = tail(e, 4, ["gpio"])
 
 
 # =========================================================== 7. notifications
@@ -1413,20 +1416,20 @@ def _(ctx, r):
         r.check(f"{name}: valid", line and line[0].startswith("VALID"), (line or [p.stderr[-200:]])[0][:200])
 
 
-@case("K03", A_DEPLOY, "Engine installs cleanly as a package",
-      ["Create a fresh virtual environment", "pip install the engine folder",
+@case("K03", A_DEPLOY, "Engine installs cleanly as a program",
+      ["cargo install the engine folder into a fresh directory",
        "Run the installed 'arivien-engine' from another folder", "Open the dashboard"],
-      "Installs, starts, and serves the dashboard page (the HTML file is included in the package).")
+      "Installs, starts, and serves the dashboard page (the HTML page is built into the program).")
 def _(ctx, r):
-    venv = OUT / "venv"
-    if not (venv / "bin" / "python").exists():
-        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-    p = subprocess.run([str(venv / "bin" / "pip"), "install", "-q", str(ROOT / "engine")], capture_output=True, text=True)
-    r.check("pip install succeeds", p.returncode == 0, p.stderr[-300:])
+    root = OUT / "install"
+    shutil.rmtree(root, ignore_errors=True)
+    p = subprocess.run(["cargo", "install", "--quiet", "--locked", "--path", str(ROOT / "engine"), "--root", str(root)],
+                       capture_output=True, text=True)
+    r.check("cargo install succeeds", p.returncode == 0, p.stderr[-300:])
     cfgp = OUT / "cfg" / "K03.yml"
     import yaml
     cfgp.write_text(yaml.safe_dump(base_cfg("K03")))
-    proc = subprocess.Popen([str(venv / "bin" / "arivien-engine"), "--config", str(cfgp), "--port", str(ENGINE_PORT),
+    proc = subprocess.Popen([str(root / "bin" / "arivien-engine"), "--config", str(cfgp), "--port", str(ENGINE_PORT),
                              "--host", "127.0.0.1"], cwd="/", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         ok, _ = wait_until(lambda: httpx.get(f"http://127.0.0.1:{ENGINE_PORT}/").status_code == 200, 10)
@@ -1446,11 +1449,13 @@ def _(ctx, r):
         return
 
 
-@case("K05", A_DEPLOY, "Engine unit tests (VS Code: pytest)", ["cd engine && pytest"], "All pass.")
+@case("K05", A_DEPLOY, "Engine unit tests (VS Code: cargo test)", ["cd engine && cargo test"], "All pass.")
 def _(ctx, r):
-    p = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=ROOT / "engine", capture_output=True, text=True)
-    last = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else p.stderr[-200:]
-    r.check("all unit tests pass", p.returncode == 0, last)
+    p = subprocess.run(["cargo", "test", "--quiet"], cwd=ROOT / "engine", capture_output=True, text=True)
+    sums = [l for l in p.stdout.splitlines() if l.startswith("test result:")]
+    passed = sum(int(l.split(" passed")[0].split()[-1]) for l in sums)
+    failed = sum(int(l.split(" failed")[0].split()[-1]) for l in sums)
+    r.check("all unit tests pass", p.returncode == 0 and failed == 0, f"{passed} passed, {failed} failed")
 
 
 @case("K06", A_DEPLOY, "Reviewer tool's own tests (VS Code task 'Test the tool')",
@@ -1735,7 +1740,7 @@ def _(ctx, r):
     import yaml
     path = OUT / "cfg" / "U15d.yml"
     path.write_text(yaml.safe_dump(cfg))
-    p = subprocess.run([sys.executable, "-m", "arivien.app", "--config", str(path), "--check", "--log-level", "ERROR"],
+    p = subprocess.run([str(ENGINE_BIN), "--config", str(path), "--check", "--log-level", "ERROR"],
                        cwd=ROOT / "engine", capture_output=True, text=True, env={**os.environ, **poster_env()})
     r.check("--check on a good file exits 0", p.returncode == 0, p.stderr[-300:])
     r.check("--check lists the lane towers", "towers: default, lane_1, lane_2" in p.stdout)

@@ -36,7 +36,7 @@ services:
 
   arivien:
     build: ./engine
-    image: arivien/engine:${ARIVIEN_VERSION:-0.2.1}
+    image: arivien/engine:${ARIVIEN_VERSION:-0.3.0}
     restart: unless-stopped
     depends_on: [mosquitto]
     env_file: .env
@@ -52,12 +52,10 @@ services:
   # demonstrated without cameras.
   simulator:
     profiles: [demo]
-    image: arivien/engine:${ARIVIEN_VERSION:-0.2.1}
+    image: arivien/engine:${ARIVIEN_VERSION:-0.3.0}
     depends_on: [mosquitto, arivien]
     env_file: .env
-    volumes:
-      - ./tools:/tools:ro
-    command: ["python", "/tools/simulate.py", "--host", "mosquitto", "--loop"]
+    command: ["arivien-simulate", "--host", "mosquitto", "--loop"]
 
 volumes:
   mosquitto-data:

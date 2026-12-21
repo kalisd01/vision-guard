@@ -60,7 +60,7 @@ def img(path):
     return f'<img class="shot" src="data:image/png;base64,{base64.b64encode(p.read_bytes()).decode()}">'
 
 
-def build(final, first, probe_before, fixes, envinfo):
+def build(final, first, probe_before, fixes, envinfo, rust_first=None):
     counts = {s: sum(1 for c in final if c["status"] == s) for s in COLORS}
     total = len(final)
     out = [f"<style>{CSS}</style>"]
@@ -95,13 +95,13 @@ def build(final, first, probe_before, fixes, envinfo):
     <tr><td>The shop owner's browser</td><td>Real Chromium, clicking buttons and reading the page; screenshots below are from it</td></tr>
     <tr><td>Webhook, WhatsApp, ntfy push</td><td>A local web server that records every request and can be switched to down, slow, hanging or erroring</td></tr>
     <tr><td>USB relay board</td><td>A virtual serial port; the bytes the engine sends are decoded and checked</td></tr>
-    <tr><td>Raspberry Pi GPIO pins</td><td>gpiozero's mock pins</td></tr>
+    <tr><td>Raspberry Pi GPIO pins</td><td>The engine's mock pins (ARIVIEN_GPIO_PIN_FACTORY=mock): every pin level is logged and checked</td></tr>
     <tr><td>Frigate accepting the camera config</td><td>Frigate 0.18.4's own config parser, run on the shipped file</td></tr></table>
     <p>To keep the run short, rule timers were shortened (for example absence after 4 s instead of 2 minutes);
     the logic is identical.</p>
     <h3>Run it yourself in VS Code</h3>
     <ol><li>Open the <code>arivien-vision</code> folder in VS Code and a terminal (<code>Ctrl+`</code>).</li>
-    <li>Unit tests: <code>cd engine</code> then <code>pytest</code> (or the Testing panel).</li>
+    <li>Unit tests: <code>cd engine</code> then <code>cargo test</code> (or the rust-analyzer Run buttons).</li>\n    <li>Build the engine the suite starts: <code>cargo build --release</code>.</li>
     <li>This user-level suite (needs Mosquitto and Node Playwright): <code>cd qa</code> then <code>python run.py --label mine</code>.</li>
     <li>One case only, e.g. the broker crash: <code>python run.py D02</code>.</li></ol>""")
 
@@ -151,6 +151,30 @@ def build(final, first, probe_before, fixes, envinfo):
                    "new code. Cases U01 to U10 start the engine with each poster's ready-made setup, cause every problem "
                    "the poster lists through real camera messages, and check the dashboard, towers, phone messages and "
                    "audit log, then fix the problems and check that everything clears. The results below are this final run.</p>")
+
+    if rust_first:
+        out.append('<h2 class="pb">Round 4: the engine rewritten in Rust</h2>')
+        out.append("<p>The whole engine was converted from Python to Rust: rules, timers, schedules, towers (mock, "
+                   "GPIO, USB relay), WhatsApp / ntfy / webhook with the message outbox, the alert log, the dashboard "
+                   "and API, the MQTT link, <code>--check</code> and the demo simulator. Log lines, error messages, "
+                   "API answers and the dashboard are the same, so this test suite (still in Python, because it only "
+                   "talks to the engine from outside) was run unchanged against the new program. Only the cases that "
+                   "started Python directly were adapted: K03 installs with <code>cargo install</code>, K05 runs "
+                   "<code>cargo test</code>, F03 uses the engine's own mock pins.</p>")
+        rf = [c for c in rust_first if c["status"] == "FAIL"]
+        out.append(f"<p>First run on the Rust engine: {len(rust_first)} cases, "
+                   f"{sum(c['status'] == 'PASS' for c in rust_first)} pass, {len(rf)} fail.</p>")
+        if rf:
+            out.append("<table><tr><th>Case</th><th>Failed check</th><th>Cause</th></tr>")
+            for c in rf:
+                bad = "; ".join(f"{l}: {d}" for l, ok, d in c["checks"] if not ok)
+                why = {"A14": "Header name sent in lower case by the new HTTP client (fixed, see the bug table)."}.get(c["id"], "")
+                out.append(f"<tr><td>{E(c['id'])}</td><td class='small'>{E(bad[:220])}</td><td>{E(why)}</td></tr>")
+            out.append("</table>")
+        out.append("<p>Every example config also gives byte-for-byte the same <code>--check</code> output from both "
+                   "engines. All 101 Python unit test cases were ported to Rust (77 test functions, because cases that pytest repeated with different inputs became one test with a loop) and all pass. The Python engine was removed "
+                   "only after that; it stays in the git history. The results below are the final run on the Rust "
+                   "engine.</p>")
 
     # ---- summary table
     out.append('<h2 class="pb">All cases at a glance (final run)</h2>')
@@ -275,6 +299,11 @@ FIXES = [
          fix="scripts/setup.sh now creates a random dashboard password and shows it once. Without a password the "
              "engine logs a warning and the dashboard shows a notice.",
          retest=["E12", "E13"]),
+    dict(title="Rust engine: header names sent in lower case", level="Low", found="Case A14 (Rust round 1)",
+         before="The new HTTP client sent 'authorization' instead of 'Authorization'. HTTP treats both the same, "
+                "but strict receivers and the test's recorder did not.",
+         fix="The client now writes header names in the usual capitalised form, as the Python engine did.",
+         retest=["A14"]),
 ]
 
 
@@ -310,13 +339,16 @@ def main():
     ap.add_argument("--final", default="final")
     ap.add_argument("--first", default="run1")
     ap.add_argument("--out", default=str(OUT / "test-report.pdf"))
+    ap.add_argument("--rust-first", default="")
     a = ap.parse_args()
     final = json.loads((OUT / f"results-{a.final}.json").read_text())
     first = json.loads((OUT / f"results-{a.first}.json").read_text()) if (OUT / f"results-{a.first}.json").exists() else []
-    env = (f"Run on {dt.datetime.now().strftime('%d %b %Y')} in a Linux cloud machine: Python 3.13, Mosquitto 2.0.18, "
+    env = (f"Run on {dt.datetime.now().strftime('%d %b %Y')} in a Linux cloud machine: engine in Rust 1.97 (release build), test suite in Python 3.13, Mosquitto 2.0.18, "
            "Chromium (Playwright), Frigate 0.18.4 config parser. Not tested here: real cameras, a real Raspberry Pi / "
            "Jetson, a physical relay, real WhatsApp delivery, the Docker image build.")
-    page = build(final, first, None, FIXES, env)
+    rf = OUT / f"results-{a.rust_first}.json"
+    rust_first = json.loads(rf.read_text()) if a.rust_first and rf.exists() else None
+    page = build(final, first, None, FIXES, env, rust_first)
     html_path = OUT / "test-report.html"
     html_path.write_text(page)
     subprocess.run(["node", "-e", f"""

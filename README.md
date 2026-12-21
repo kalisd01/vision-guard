@@ -134,7 +134,7 @@ as a different rule source without changing the engine.
 - Neutral classification states (e.g. `occluded`) pause the timers. A hand
   over the tray can neither raise nor clear an alert.
 
-These are covered by tests in `engine/tests/test_engine.py`.
+These are covered by tests in `engine/tests/engine.rs`.
 
 **3. Hailo vs Jetson pipeline?** Both use stock Frigate images, so there is
 nothing to compile ourselves:
@@ -162,24 +162,42 @@ compose.lanes.yml         Second USB relay board for lane / bay towers
 config/arivien.yml        Rules, tower, notifications
 config/examples/          Ready-made setups, one per industry poster
 config/frigate/config.yml Cameras, zones, detector, recording
-engine/                   Arivien engine (Python 3.11+)
-tools/simulate.py         Fake Frigate MQTT traffic for demos and tests
+engine/                   Arivien engine (Rust): arivien-engine and arivien-simulate
 docs/                     Installer guide, wiring, WhatsApp setup, use cases
 ```
 
 ## Engine development
 
+The engine is one Rust program (stable Rust 1.80 or newer). It has no runtime
+dependencies: the dashboard page, SQLite and TLS are built in.
+
 ```bash
-cd engine && pip install -e ".[dev]" && pytest
+cd engine && cargo test
 ```
 
 ```bash
-python -m arivien.app --config ../config/arivien.yml --port 8080
+cargo run --release -- --config ../config/arivien.yml --port 8080
 ```
+
+```bash
+cargo run --release -- --config ../config/arivien.yml --check
+```
+
+`--check` validates a config and lists its rules and towers without touching
+the live database. `arivien-simulate --host localhost` (also in the Docker
+image) replays the demo scenario as fake Frigate messages.
+
+Engine layout: `src/rules.rs` (rules, debounce, schedules), `src/engine.rs`
+(routing and alerts), `src/outputs.rs` (towers: mock, GPIO, USB relay),
+`src/notify.rs` (webhook, WhatsApp, ntfy and the outbox), `src/store.rs`
+(alert log), `src/web.rs` (dashboard and API), `src/mqtt.rs`, `src/app.rs`.
+
+To try the GPIO driver without a Raspberry Pi, set
+`ARIVIEN_GPIO_PIN_FACTORY=mock`: pin levels are then written to the log.
 
 API: `GET /api/status`, `GET /api/alerts`, `GET /api/alerts.csv` (audit log),
 `POST /api/alerts/{id}/ack`, `POST /api/ack`, `POST /api/tower/test[?name=lane_1]`. POST requests must send the header
-`X-Arivien-Action: 1`. Interactive docs are at `/api/docs`.
+`X-Arivien-Action: 1`.
 
 ## User-level test suite
 
@@ -187,7 +205,13 @@ API: `GET /api/status`, `GET /api/alerts`, `GET /api/alerts.csv` (audit log),
 Frigate / webhook / ntfy / WhatsApp servers and a real Chromium browser:
 setup mistakes, every rule, hostile input, broker/Frigate/internet/power
 failures, the dashboard, relay hardware (virtual serial port, mock GPIO),
-notifications, load and a soak run. Needs `mosquitto` and Node Playwright.
+notifications, load and a soak run. The suite itself is Python: it tests the
+engine only from the outside, as a user would. Needs `mosquitto`, Node
+Playwright and a release build of the engine.
+
+```bash
+cd engine && cargo build --release
+```
 
 ```bash
 cd qa && python run.py --label mine

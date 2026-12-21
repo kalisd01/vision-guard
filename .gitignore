@@ -12,3 +12,6 @@ qa/probe.py
 engine/build/
 *.egg-info/
 reports/
+
+# Rust build output
+engine/target/

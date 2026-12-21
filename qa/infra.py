@@ -27,6 +27,8 @@ import yaml
 QA = Path(__file__).resolve().parent
 ROOT = QA.parent
 ENGINE_DIR = ROOT / "engine"
+# The engine under test: the Rust release build (cargo build --release).
+ENGINE_BIN = Path(os.environ.get("ARIVIEN_ENGINE_BIN", ENGINE_DIR / "target" / "release" / "arivien-engine"))
 OUT = QA / "out"
 EVID = OUT / "evidence"
 MOSQUITTO = shutil.which("mosquitto") or "/usr/sbin/mosquitto"
@@ -277,7 +279,7 @@ class Engine:
         env = {**os.environ, **self.env}
         self._log = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "arivien.app", "--config", str(self.cfg_path), "--port", str(self.port),
+            [str(ENGINE_BIN), "--config", str(self.cfg_path), "--port", str(self.port),
              "--host", "127.0.0.1"],
             cwd=ENGINE_DIR, stdout=self._log, stderr=subprocess.STDOUT, env=env)
         if wait:
