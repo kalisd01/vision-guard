@@ -17,3 +17,6 @@ services:
       - ${ARIVIEN_GPIOCHIP:-/dev/gpiochip0}
     group_add:
       - "${GPIO_GID:-997}"     # `getent group gpio` on the Pi
+      # For the lane relay board added by compose.lanes.yml. It gives access
+      # only to serial devices that are passed in, so it is harmless without it.
+      - "${DIALOUT_GID:-20}"   # `getent group dialout` on the Pi

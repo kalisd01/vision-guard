@@ -8,5 +8,6 @@ services:
       LANE_TOWER_DRIVER: serial
     devices:
       - ${LANE_RELAY_PORT:-/dev/ttyUSB1}
-    group_add:
-      - "${DIALOUT_GID:-20}"   # `getent group dialout` on the box
+    # No group_add here: the dialout group the relay needs is already added by
+    # compose.hailo.yml and compose.jetson.yml. Adding it again makes Compose
+    # reject the merged file ("group_add items at 0 and 1 are equal").
