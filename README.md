@@ -68,15 +68,21 @@ are built in and raise a critical alert (red light, buzzer, notification):
 | Monitoring link lost | The engine cannot reach the MQTT broker for 30 s (`broker_link`) |
 | Frigate offline | Frigate reports offline, or has not reported within 60 s of startup (`frigate_offline`) |
 
-Also: garbage or oversized camera messages are ignored, notifications are
-retried (2, 5, 15, 30 s) and each channel has its own queue so one dead
-service never delays the others, dashboard buttons refuse requests from other
-websites, and the dashboard can be password-protected with `DASHBOARD_PASSWORD`.
-
-Known limitation: Frigate does not keep zone counts on the broker. If only the
-engine restarts mid-shift, an absence rule shows "waiting for data" until the
-next change in that zone. Restart with `docker compose restart` (Frigate too)
-to get fresh counts at once.
+Also:
+- Garbage or oversized camera messages are ignored.
+- **Phone messages are never lost to an outage.** Every message is kept in the
+  alert database until it is delivered. It is retried (2, 5, 15, 30 s, then
+  every minute) for up to 24 hours (`notify.give_up_after_seconds`), also
+  across a reboot or power cut. One that arrives late starts with "⏱ Sent …
+  late". The dashboard shows how many are waiting. A message the service
+  refuses outright (for example a wrong token) is logged and not retried.
+- Each channel has its own queue, so one dead service never delays the others.
+- **After an engine restart the counts are known at once.** The engine asks
+  Frigate who is in each zone right now (`frigate/onConnect` →
+  `frigate/camera_activity`), so an already-empty station still alarms.
+- Dashboard buttons refuse requests from other websites.
+- `scripts/setup.sh` gives the dashboard a random password and shows it once.
+  If it is left empty, the dashboard and the log show a warning.
 
 ## Quick start
 

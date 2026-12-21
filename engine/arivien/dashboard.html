@@ -47,6 +47,8 @@
   .bar { height:4px; background:#23262a; border-radius:2px; margin-top:4px; width:120px; }
   .bar > div { height:100%; background:var(--amber); border-radius:2px; }
   .conn { font-size:12px; }
+  .warnbar { display:none; background:rgba(255,176,32,.12); border-bottom:1px solid rgba(255,176,32,.35);
+             color:var(--amber); font-size:13px; padding:8px 18px; text-align:center; }
   .lanes { display:flex; flex-wrap:wrap; gap:10px; }
   .lane { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; }
   .lane .dot { width:16px; height:16px; border-radius:50%; background:#2a2d31; }
@@ -66,6 +68,9 @@
   <span class="conn muted" id="conn">connecting…</span>
   <a class="btn" id="frigate" href="{{FRIGATE_URL}}" target="_blank" rel="noopener">Cameras &amp; zones ↗</a>
 </header>
+<div class="warnbar" id="nologin">No password is set: anyone on this network can open this page and silence alarms.
+  Set DASHBOARD_PASSWORD in .env and restart.</div>
+<div class="warnbar" id="waiting"></div>
 <main>
   <section class="top">
     <div class="tower">
@@ -138,6 +143,11 @@ async function refresh() {
   try {
     s = await (await fetch("/api/status")).json();
   } catch (e) { $("conn").textContent = "engine unreachable"; return; }
+  $("nologin").style.display = s.login === false ? "block" : "none";
+  $("waiting").style.display = s.notify_waiting ? "block" : "none";
+  $("waiting").textContent = s.notify_waiting
+    ? `${s.notify_waiting} phone message(s) waiting to send: the internet or the message service is down. They will go out when it is back.`
+    : "";
   $("conn").textContent = s.last_message_age == null ? "no data from Frigate yet"
                          : `last update ${dur(s.last_message_age)} ago`;
 

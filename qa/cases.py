@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import zoneinfo
+from pathlib import Path
 
 import httpx
 
@@ -75,8 +76,8 @@ def _(ctx, r):
     with Engine("A01") as e:
         ready = time.time() - t0
         r.check("healthy within 5 s", ready < 5, f"{ready:.1f} s")
-        ok, _ = wait_until(lambda: "subscribing to 4 topics" in e.log(), 5)
-        r.check("connected and subscribed to 4 topics", ok)
+        ok, _ = wait_until(lambda: "subscribing to 5 topics" in e.log(), 5)
+        r.check("connected and subscribed to 5 topics (4 rule topics + Frigate's live state)", ok)
         r.check("dashboard page returns 200", e.api("GET", "/").status_code == 200)
         r.check("5 rules loaded (3 own + 2 health checks)", len(e.status()["rules"]) == 5)
         r.log_excerpt = tail(e, 6)
@@ -716,8 +717,9 @@ def _(ctx, r):
 
 
 @case("D09", A_OFFLINE, "Internet down: push server name cannot be resolved",
-      ["ntfy server set to a host that does not exist", "Raise an alert"],
-      "Error logged, tower and dashboard unaffected, engine keeps running.")
+      ["ntfy server set to a host that does not exist", "Raise an alert", "Look at the dashboard"],
+      "Error logged; the message is kept and retried instead of dropped; the dashboard says a message is "
+      "waiting; tower and engine unaffected.")
 def _(ctx, r):
     cfg = base_cfg("D09")
     cfg["notify"] = {"cooldown_seconds": 0, "retry_delays": [1],
@@ -726,8 +728,16 @@ def _(ctx, r):
         ctx.pub.pub(STOCK, "1")
         ok, _ = wait_until(lambda: e.tower()["red"], 4)
         r.check("tower red", ok)
-        ok, _ = wait_until(lambda: "given up" in e.log(), 20)
-        r.check("gave up cleanly after retries", ok, tail(e, 2, ["ntfy"]))
+        ok, _ = wait_until(lambda: e.log().count("ntfy notification failed") >= 3, 20)
+        r.check("keeps retrying (not given up after a few tries)", ok and "given up" not in e.log(),
+                tail(e, 2, ["ntfy"]))
+        r.check("dashboard reports 1 message waiting", e.status().get("notify_waiting") == 1,
+                e.status().get("notify_waiting"))
+        out = browser([{"goto": e.url}, {"wait": 2500},
+                       {"eval": "document.getElementById('waiting').innerText", "as": "w"}, {"shot": shot("D09")}])
+        r.evidence.append(shot("D09"))
+        r.check("dashboard banner says messages are waiting", "waiting to send" in out["values"].get("w", ""),
+                out["values"].get("w"))
         r.check("engine still healthy", e.healthy())
 
 
@@ -777,22 +787,60 @@ def _(ctx, r):
         e2.stop()
 
 
+class LiveFrigate:
+    """Answers the engine's live-state request the way Frigate 0.18 does: a
+    message on frigate/onConnect makes it publish frigate/camera_activity."""
+
+    def __init__(self, ctx, cameras):
+        import paho.mqtt.client as mqtt
+        self.asked = 0
+        self.cameras = cameras
+        self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"qa-live-{time.time():.0f}")
+        self.c.username_pw_set(MQTT_USER, MQTT_PASS)
+        self.c.on_message = self._on
+        self.c.connect("127.0.0.1", BROKER_PORT)
+        self.c.subscribe("frigate/onConnect", qos=1)
+        self.c.loop_start()
+        time.sleep(0.5)
+
+    def _on(self, c, u, msg):
+        self.asked += 1
+        c.publish("frigate/camera_activity", json.dumps(self.cameras), qos=1)
+
+    def close(self):
+        self.c.loop_stop(); self.c.disconnect()
+
+
 @case("D13", A_OFFLINE, "Engine restarted in the middle of a shift (Frigate keeps running)",
-      ["Operator absent (count 0)", "Restart only the engine", "Frigate does not resend counts"],
-      "Known limitation: Frigate does not keep zone counts on the broker, so the absence rule waits for the next change.")
+      ["Operator absent (count 0)", "Restart only the engine", "Frigate does not resend counts by itself"],
+      "The engine asks Frigate who is where right now, learns the station is empty and raises the alert; "
+      "an occupied station stays quiet.")
 def _(ctx, r):
     cfg = base_cfg("D13")
     with start_online(ctx, "D13", cfg) as e:
         ctx.pub.pub(ZONE, "0"); time.sleep(1)
-    with start_online(ctx, "D13", cfg) as e:
-        time.sleep(6)
-        v = e.rule("packing_absence")["value"]
-        r.check("absence value unknown after restart", v is None, v)
-        r.check("dashboard shows 'waiting for data' instead of OK", v is None)
-    r.status = "LIMITATION"
-    r.note("Frigate publishes zone counts only when they change and does not retain them. After an engine-only "
-           "restart, absence is detected again at the next change. Restart the engine together with Frigate "
-           "(docker compose restart) to get fresh counts immediately.")
+    # Frigate's live state: one person, standing somewhere else on the bench camera.
+    frigate = LiveFrigate(ctx, {"bench": {"motion": False, "config": {}, "objects": [
+        {"id": "a", "label": "person", "stationary": True, "current_zones": []}]},
+        "stockroom": {"motion": False, "config": {}, "objects": []}})
+    try:
+        with start_online(ctx, "D13", cfg) as e:
+            ok, _ = wait_until(lambda: frigate.asked >= 1, 5)
+            r.check("engine asks Frigate for its live state on connect", ok, f"asked {frigate.asked}x")
+            ok, _ = wait_until(lambda: e.rule("packing_absence")["value"] == 0, 5)
+            r.check("absence count known at once (0), not 'waiting for data'", ok, e.rule("packing_absence")["value"])
+            ok, _ = wait_until(lambda: "packing_absence" in e.active_ids(), 8)
+            r.check("empty station alarms after the normal 4 s", ok, e.active_ids())
+            r.log_excerpt = tail(e, 8, ["live state", "ALERT"])
+        # Same restart while the operator IS at the station.
+        frigate.cameras["bench"]["objects"][0]["current_zones"] = ["packing_station"]
+        with start_online(ctx, "D13", cfg) as e:
+            ok, _ = wait_until(lambda: e.rule("packing_absence")["value"] == 1, 5)
+            r.check("occupied station: count 1 from live state", ok, e.rule("packing_absence")["value"])
+            time.sleep(6)
+            r.check("occupied station stays quiet", "packing_absence" not in e.active_ids(), e.active_ids())
+    finally:
+        frigate.close()
 
 
 @case("D14", A_OFFLINE, "Dashboard open while the engine stops and comes back",
@@ -824,6 +872,42 @@ def _(ctx, r):
 
 
 # =========================================================== 5. dashboard
+
+@case("D17", A_OFFLINE, "Internet down for longer than the old retry limit",
+      ["Webhook unreachable", "Raise an alert", "Wait 15 s (old code gave up after about 7 s with these settings)",
+       "Bring the webhook back"],
+      "The message waits and is delivered when the connection returns.")
+def _(ctx, r):
+    ctx.mock.down()
+    with start_online(ctx, "D17") as e:
+        ctx.pub.pub(STOCK, "1")
+        time.sleep(15)
+        r.check("still waiting after 15 s, not dropped", e.status().get("notify_waiting") == 1 and "given up" not in e.log(),
+                e.status().get("notify_waiting"))
+        ctx.mock.up()
+        ok, _ = wait_until(lambda: [w for w in ctx.mock.webhooks() if w["event"] == "raised"], 10)
+        r.check("delivered when the connection is back", ok)
+        r.check("nothing left waiting", wait_until(lambda: e.status().get("notify_waiting") == 0, 5)[0])
+        r.log_excerpt = tail(e, 4, ["webhook"])
+
+
+@case("D18", A_OFFLINE, "Power cut while the internet is down",
+      ["Webhook unreachable", "Raise an alert", "Pull the plug (kill -9)", "Internet back, box boots again"],
+      "The alert message was kept on disk and is sent after the reboot.")
+def _(ctx, r):
+    ctx.mock.down()
+    cfg = base_cfg("D18")
+    e = start_online(ctx, "D18", cfg)
+    ctx.pub.pub(STOCK, "1")
+    wait_until(lambda: "webhook notification failed" in e.log(), 8)
+    e.kill9()
+    ctx.mock.up()
+    with Engine("D18", cfg) as e2:
+        ok, _ = wait_until(lambda: [w for w in ctx.mock.webhooks() if w["event"] == "raised"], 12)
+        r.check("message from before the power cut delivered after the reboot", ok)
+        r.check("log says it was left over from before", "from before the restart" in e2.log(), tail(e2, 3, ["webhook"]))
+        r.log_excerpt = tail(e2, 4, ["webhook"])
+
 
 @case("E01", A_UI, "First look: all clear",
       ["Open the dashboard with everything normal"], "Green lamp lit, 'All clear', every rule listed, no page errors.")
@@ -1664,3 +1748,38 @@ def _(ctx, r):
 def _(ctx, r):
     config_error_case(ctx, r, "U16", raw="mqtt: {}\ntowers:\n  \"x');alert(1);('\": {}\nrules: []\n",
                       expect_words=["tower name", "letters, digits"])
+
+
+
+@case("E13", A_UI, "Warning when the dashboard has no password, and setup makes one",
+      ["Start with DASHBOARD_PASSWORD empty and open the dashboard", "Run scripts/setup.sh on a fresh copy"],
+      "A clear notice on the page and in the log; setup.sh writes a random password and shows it once.")
+def _(ctx, r):
+    with start_online(ctx, "E13") as e:
+        out = browser([{"goto": e.url}, {"wait": 2500},
+                       {"eval": "getComputedStyle(document.getElementById('nologin')).display", "as": "shown"},
+                       {"eval": "document.getElementById('nologin').innerText", "as": "text"},
+                       {"shot": shot("E13")}])
+        r.evidence.append(shot("E13"))
+        r.check("notice visible on the dashboard", out["values"].get("shown") == "block", out["values"])
+        r.check("notice explains the risk", "silence alarms" in out["values"].get("text", ""))
+        r.check("warning in the engine log", "NO password" in e.log())
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        (tmp / "scripts").mkdir(); (tmp / "config" / "mosquitto").mkdir(parents=True); (tmp / "bin").mkdir()
+        shutil.copy(ROOT / "scripts" / "setup.sh", tmp / "scripts")
+        shutil.copy(ROOT / ".env.example", tmp)
+        (tmp / "bin" / "docker").write_text("#!/bin/sh\nexit 0\n"); (tmp / "bin" / "docker").chmod(0o755)
+        env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}"}
+        p = subprocess.run(["bash", "scripts/setup.sh"], cwd=tmp, capture_output=True, text=True, env=env)
+        line = next((l for l in (tmp / ".env").read_text().splitlines() if l.startswith("DASHBOARD_PASSWORD=")), "")
+        pw = line.split("=", 1)[1]
+        r.check("setup.sh writes a random dashboard password", len(pw) >= 12, f"{len(pw)} characters")
+        r.check("and shows it once", pw in p.stdout and "shown only once" in p.stdout)
+        p2 = subprocess.run(["bash", "scripts/setup.sh"], cwd=tmp, capture_output=True, text=True, env=env)
+        r.check("running setup.sh again keeps the same password and does not print it",
+                line in (tmp / ".env").read_text() and pw not in p2.stdout)
+    finally:
+        shutil.rmtree(tmp)

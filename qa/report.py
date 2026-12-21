@@ -145,7 +145,9 @@ def build(final, first, probe_before, fixes, envinfo):
                    "alerts on WhatsApp and phone already existed. These promises on the posters did not, so they were built:</p>")
         out.append("<table><tr><th>Poster promise</th><th>What was missing</th><th>What was built</th></tr>" + "".join(
             f"<tr><td>{E(a)}</td><td>{E(b)}</td><td>{E(c)}</td></tr>" for a, b, c in POSTER_GAPS) + "</table>")
-        out.append(f"<p>Then the whole suite ({len(final)} cases, including {len(posters)} new ones) was run again on the "
+        out.append("<p>After that, the three Medium findings from the code review were fixed (see the last three "
+                   "bugs in the table above). The empty-station limitation (D13) is now a normal passing case.</p>")
+        out.append(f"<p>Then the whole suite ({len(final)} cases, including {len(posters)} poster cases) was run again on the "
                    "new code. Cases U01 to U10 start the engine with each poster's ready-made setup, cause every problem "
                    "the poster lists through real camera messages, and check the dashboard, towers, phone messages and "
                    "audit log, then fix the problems and check that everything clears. The results below are this final run.</p>")
@@ -251,6 +253,28 @@ FIXES = [
          fix="New compose.lanes.yml passes LANE_RELAY_PORT into the container (with the dialout group); "
              "documented in docs/use-cases.md and checked by CI.",
          retest=["U02", "U15"]),
+    dict(title="An empty station was not noticed after an engine-only restart",
+         before="Frigate sends zone counts only when they change and does not keep them on the broker. After the "
+                "engine restarted, an already-empty desk showed 'waiting for data' and never alarmed (case D13, "
+                "earlier listed as a known limitation).",
+         found="Test D13 and crack-review (Medium)", level="Medium",
+         fix="On every connect, and whenever Frigate comes back online, the engine publishes frigate/onConnect; "
+             "Frigate answers with its live state (every tracked object and its current zones) and the engine "
+             "sets each zone count from it. Checked against Frigate 0.18.4's own code.",
+         retest=["D13"]),
+    dict(title="Phone messages were lost after about a minute of outage, or on a reboot",
+         before="Retries stopped after 5 attempts and the queue was only in memory.",
+         found="Crack-review (Medium)", level="Medium",
+         fix="Every message is written to an outbox table in the alert database first, and retried for up to 24 h, "
+             "also after a power cut. Late messages say so; the dashboard shows how many are waiting; a message "
+             "the service refuses (4xx) is not retried so it cannot block the others.",
+         retest=["D09", "D17", "D18", "D08", "G05"]),
+    dict(title="The dashboard had no password unless one was set by hand",
+         before="Anyone on the shop Wi-Fi could open it, silence alarms and download the alert log.",
+         found="Crack-review (Medium)", level="Medium",
+         fix="scripts/setup.sh now creates a random dashboard password and shows it once. Without a password the "
+             "engine logs a warning and the dashboard shows a notice.",
+         retest=["E12", "E13"]),
 ]
 
 

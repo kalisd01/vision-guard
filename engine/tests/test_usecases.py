@@ -332,3 +332,24 @@ def test_lane_test_button_keeps_tower_name_out_of_script(tmp_path):
     page = client.get("/").text
     assert "data-tower=" in page
     assert "test?name=${encodeURIComponent(n)}')" not in page  # the name is never put inside onclick code
+
+
+def test_check_mode_does_not_touch_the_live_database(tmp_path):
+    import sqlite3
+    import subprocess
+    import sys
+    import yaml
+    db = tmp_path / "live.db"
+    con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE alerts (id INTEGER PRIMARY KEY, rule_id TEXT, rule_name TEXT, rule_type TEXT,"
+                      " severity TEXT, camera TEXT, message TEXT, started_at REAL, ended_at REAL, acked_at REAL);"
+                      "INSERT INTO alerts VALUES (1,'x','X','absence','warning',NULL,'m',1.0,NULL,NULL);")
+    con.commit(); con.close()
+    cfg = tmp_path / "c.yml"
+    cfg.write_text(yaml.safe_dump({"mqtt": {}, "database": str(db),
+                                   "rules": [{"id": "x", "type": "absence", "zone": "z"}]}))
+    p = subprocess.run([sys.executable, "-m", "arivien.app", "--config", str(cfg), "--check"],
+                       capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    assert p.returncode == 0, p.stderr
+    row = sqlite3.connect(db).execute("SELECT ended_at FROM alerts WHERE id = 1").fetchone()
+    assert row == (None,)  # the running engine's open alert is left alone

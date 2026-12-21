@@ -45,7 +45,8 @@ def build(cfg: dict):
             r.towers = list(tower.towers)
     store = AlertStore(cfg.get("database", "/data/arivien.db"))
     frigate = cfg.get("frigate", {})
-    notifier = Notifier(cfg.get("notify", {}), frigate.get("api_url"), tz, site)
+    notifier = Notifier(cfg.get("notify", {}), frigate.get("api_url"), tz, site,
+                        db_path=cfg.get("database", "/data/arivien.db"))
     configured = {n for n, _ in notifier.channels}
     for r in rules:
         missing = sorted(set(r.notify_channels or []) - configured)
@@ -92,6 +93,13 @@ def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
         log.info("MQTT connected; subscribing to %d topics", len(subs))
         for t in subs:
             c.subscribe(t, qos=1)
+        request_live_state(c)
+
+    def request_live_state(c):
+        # Ask Frigate who is in each zone right now: counts are only sent on
+        # change, so without this an already-empty desk would never alarm.
+        if engine._zone_rules():
+            c.publish(engine.live_state_request_topic, "", qos=1)
 
     def on_disconnect(c, userdata, flags, reason, props):
         log.warning("MQTT disconnected (%s); reconnecting", reason)
@@ -100,6 +108,9 @@ def start_mqtt(cfg: dict, engine: Engine) -> mqtt.Client:
     def on_message(c, userdata, msg):
         try:
             engine.handle_message(msg.topic, msg.payload)
+            # Frigate came (back) online: ask again in case counts were missed.
+            if msg.topic == f"{engine.prefix}/available" and msg.payload.strip().lower() == b"online":
+                request_live_state(c)
         except Exception:
             log.exception("could not handle message on %s", msg.topic)
 
@@ -129,6 +140,10 @@ def main() -> None:
 
     try:
         cfg = config_mod.load(args.config)
+        if args.check:
+            # Never touch the live alert database or the message outbox from a
+            # check: the real engine may be running next to it.
+            cfg["database"] = ":memory:"
         engine, tower, store, site, ui_url, web_cfg = build(cfg)
     except FileNotFoundError as e:
         _fatal(f"file not found: {e.filename}")

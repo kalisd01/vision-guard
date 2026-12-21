@@ -249,6 +249,7 @@ def test_status_shape():
         "frigate/packing_station/person",
         "frigate/bench/classification/white_tray",
         "frigate/available",
+        "frigate/camera_activity",  # Frigate's live snapshot, used after a restart
     }
 
 

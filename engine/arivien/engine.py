@@ -7,6 +7,7 @@ Thread-safe: the MQTT thread calls `handle_message`, a ticker thread calls
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import threading
 import time
@@ -15,13 +16,16 @@ from typing import Any, Callable, Protocol
 
 from paho.mqtt.client import topic_matches_sub
 
-from .rules import FrigateOfflineRule, LinkRule, Rule
+from .rules import FrigateOfflineRule, LinkRule, Rule, ZoneCountRule
 
 log = logging.getLogger(__name__)
 
 # Frigate's payloads are counts, class names or "online"/"offline". Anything
 # longer is garbage; keeping it would bloat every dashboard refresh.
 MAX_PAYLOAD_CHARS = 256
+# Frigate's live snapshot of every tracked object (see `request_live_state`)
+# lists every camera, so it is allowed to be much bigger.
+MAX_ACTIVITY_CHARS = 1_000_000
 
 
 @dataclass
@@ -74,11 +78,74 @@ class Engine:
     # ---- inputs --------------------------------------------------------
 
     def subscriptions(self) -> list[str]:
-        return sorted({t for t, _ in self._routes})
+        topics = {t for t, _ in self._routes}
+        if self._zone_rules():
+            topics.add(self.activity_topic)
+        return sorted(topics)
+
+    # Frigate publishes zone counts only when they change and does not keep
+    # them on the broker, so after the engine (or its broker link) restarts
+    # it would not know that a desk is already empty. Publishing anything to
+    # `<prefix>/onConnect` makes Frigate answer on `<prefix>/camera_activity`
+    # with every object it is tracking right now and the zones it is in.
+    @property
+    def live_state_request_topic(self) -> str:
+        return f"{self.prefix}/onConnect"
+
+    @property
+    def activity_topic(self) -> str:
+        return f"{self.prefix}/camera_activity"
+
+    def _zone_rules(self) -> list[ZoneCountRule]:
+        return [r for r in self.rules if isinstance(r, ZoneCountRule)]
+
+    def _apply_live_state(self, text: str, now: float) -> None:
+        """Set every zone rule's count from Frigate's live snapshot."""
+        try:
+            cameras = json.loads(text)
+        except ValueError:
+            log.warning("ignoring unreadable camera_activity message")
+            return
+        if not isinstance(cameras, dict):
+            return
+        # Only cameras Frigate has processed a frame for carry an object list;
+        # right after Frigate starts there may be none yet (it then publishes
+        # every zone count itself).
+        objects_by_camera = {
+            cam: [o for o in data["objects"] if isinstance(o, dict)]
+            for cam, data in cameras.items()
+            if isinstance(data, dict) and isinstance(data.get("objects"), list)
+        }
+        if not objects_by_camera:
+            return
+        everything = [o for objs in objects_by_camera.values() for o in objs]
+        with self.lock:
+            self.last_message_at = now
+            for rule in self._zone_rules():
+                if rule.camera and rule.camera not in objects_by_camera:
+                    continue  # that camera's state is not known yet
+                count = sum(
+                    1 for o in everything
+                    if rule.zone in (o.get("current_zones") or [])
+                    and str(o.get("label", "")).replace("-verified", "") == rule.object
+                )
+                if rule.last_value != count:
+                    log.info("%s: %d %s in '%s' (from Frigate's live state)", rule.id, count, rule.object, rule.zone)
+                rule.last_value, rule.last_value_at = count, now
+                try:
+                    self._evaluate(rule, now)
+                except Exception:
+                    log.exception("rule %s failed on live state", rule.id)
 
     def handle_message(self, topic: str, payload: bytes | str, now: float | None = None) -> None:
         now = self.clock() if now is None else now
         text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else payload
+        if topic == self.activity_topic:
+            if len(text) > MAX_ACTIVITY_CHARS:
+                log.warning("ignoring oversized camera_activity (%d chars)", len(text))
+                return
+            self._apply_live_state(text, now)
+            return
         if len(text) > MAX_PAYLOAD_CHARS:
             log.warning("ignoring oversized payload (%d chars) on %s", len(text), topic)
             return

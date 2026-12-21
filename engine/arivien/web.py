@@ -6,6 +6,7 @@ import csv
 import datetime as dt
 import html
 import io
+import logging
 import secrets
 import threading
 from pathlib import Path
@@ -13,6 +14,8 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+log = logging.getLogger(__name__)
 
 # Header every state-changing request must carry. Browsers will not let
 # another website add a custom header to a cross-site request without a CORS
@@ -50,6 +53,9 @@ def create_app(engine, tower, store, frigate_ui_url: str | None, site: str, web_
     # Optional login. Without a password the dashboard is open to the LAN.
     user, password = web_cfg.get("username") or "admin", web_cfg.get("password") or ""
     basic = HTTPBasic(auto_error=False)
+    if not password:
+        log.warning("the dashboard has NO password: anyone on this network can open it, silence alarms "
+                    "and download the alert log. Set DASHBOARD_PASSWORD in .env (scripts/setup.sh makes one).")
 
     def login(creds: HTTPBasicCredentials | None = Depends(basic)) -> None:
         if not password:
@@ -74,6 +80,9 @@ def create_app(engine, tower, store, frigate_ui_url: str | None, site: str, web_
     @app.get("/api/status", dependencies=[Depends(login)])
     def status() -> dict:
         data = engine.status()
+        data["login"] = bool(password)
+        outbox = next((s for s in getattr(engine, "sinks", []) if hasattr(s, "waiting")), None)
+        data["notify_waiting"] = outbox.waiting() if outbox is not None else 0
         data["tower"] = tower.state()
         if hasattr(tower, "states"):
             data["towers"] = tower.states()

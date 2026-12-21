@@ -2,16 +2,24 @@
 
 Sends happen on a background worker so a slow network never delays the
 tower light. A per-rule cooldown stops a flapping rule from spamming phones.
+
+Every message is first written to an outbox table in the alert database, then
+sent. If the internet or the receiving service is down, it stays there and is
+retried until it is delivered (or is too old to matter), also across a power
+cut or reboot. A message that arrives late says so.
 """
 
 from __future__ import annotations
 
 import base64
 import datetime as dt
+import json
 import logging
 import queue
+import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -145,10 +153,106 @@ class NtfyChannel(Channel):
             self.http.post(url, params=params, content=text.encode(), headers=headers).raise_for_status()
 
 
+OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    event TEXT NOT NULL,
+    alert TEXT NOT NULL,
+    text TEXT NOT NULL,
+    recipients TEXT,
+    snapshot BLOB,
+    created_at REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_channel ON outbox(channel, id);
+"""
+MAX_SNAPSHOT_BYTES = 3_000_000
+MAX_WAITING_PER_CHANNEL = 2000
+LATE_AFTER = 120  # seconds: later than this, the message says it was delayed
+
+
+def _ago(seconds: float) -> str:
+    s = int(seconds)
+    if s < 3600:
+        return f"{s // 60} min"
+    return f"{s // 3600} h {s % 3600 // 60} min"
+
+
+class Outbox:
+    """Messages waiting to be sent, one queue per channel, kept in SQLite."""
+
+    def __init__(self, path: str | None) -> None:
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path or ":memory:", check_same_thread=False, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        with self.lock, self.db:
+            self.db.executescript(OUTBOX_SCHEMA)
+
+    def add(self, channel: str, event: str, alert: dict, text: str, to: Any, snapshot: bytes | None,
+            now: float) -> None:
+        if snapshot is not None and len(snapshot) > MAX_SNAPSHOT_BYTES:
+            snapshot = None
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO outbox (channel, event, alert, text, recipients, snapshot, created_at, next_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (channel, event, json.dumps(alert, ensure_ascii=False), text,
+                 json.dumps(to) if to else None, snapshot, now, now),
+            )
+            waiting = self.db.execute("SELECT COUNT(*) FROM outbox WHERE channel = ?", (channel,)).fetchone()[0]
+            if waiting > MAX_WAITING_PER_CHANNEL:
+                self.db.execute(
+                    "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE channel = ? ORDER BY id LIMIT ?)",
+                    (channel, waiting - MAX_WAITING_PER_CHANNEL))
+                log.error("%s: more than %d messages waiting; dropped the oldest", channel, MAX_WAITING_PER_CHANNEL)
+
+    def first(self, channel: str) -> sqlite3.Row | None:
+        """Oldest waiting message: messages go out in the order they happened."""
+        with self.lock:
+            return self.db.execute("SELECT * FROM outbox WHERE channel = ? ORDER BY id LIMIT 1",
+                                   (channel,)).fetchone()
+
+    def done(self, msg_id: int) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM outbox WHERE id = ?", (msg_id,))
+
+    def retry(self, msg_id: int, attempts: int, next_at: float) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE outbox SET attempts = ?, next_at = ? WHERE id = ?", (attempts, next_at, msg_id))
+
+    def waiting(self, channel: str | None = None) -> int:
+        with self.lock:
+            if channel is None:
+                return self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            return self.db.execute("SELECT COUNT(*) FROM outbox WHERE channel = ?", (channel,)).fetchone()[0]
+
+    def forget_channels_except(self, names: set[str]) -> None:
+        with self.lock, self.db:
+            rows = self.db.execute("SELECT channel, COUNT(*) FROM outbox GROUP BY channel").fetchall()
+            for channel, n in rows:
+                if channel not in names:
+                    log.warning("dropping %d waiting %s message(s): that channel is no longer set up", n, channel)
+                    self.db.execute("DELETE FROM outbox WHERE channel = ?", (channel,))
+
+
+def _permanent(error: Exception) -> bool:
+    """A 4xx answer (bad token, unknown number, wrong URL) will not fix itself
+    by waiting; retrying it would only hold up the messages behind it."""
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        return 400 <= code < 500 and code not in (408, 425, 429)
+    return False
+
+
 class Notifier:
     """Alert sink that fans alerts out to the configured channels."""
 
-    def __init__(self, cfg: dict[str, Any], frigate_url: str | None, tz=None, site: str = "Arivien") -> None:
+    def __init__(self, cfg: dict[str, Any], frigate_url: str | None, tz=None, site: str = "Arivien",
+                 db_path: str | None = None) -> None:
         self.http = httpx.Client(timeout=15)
         self.tz = tz
         self.site = site
@@ -168,11 +272,23 @@ class Notifier:
         # (rule_id, started_at) of alerts whose "raised" message was skipped
         self.suppressed: set[tuple[str, float]] = set()
         # Seconds to wait before each retry when a channel fails (network
-        # blip, router reboot, server restarting). After the last one, give up.
-        self.retry_delays = [float(x) for x in cfg.get("retry_delays", [2, 5, 15, 30])]
+        # blip, router reboot, server restarting). After the list runs out the
+        # last delay repeats, until the message is `give_up_after_seconds` old.
+        self.retry_delays = [float(x) for x in cfg.get("retry_delays", [2, 5, 15, 30, 60])] or [60.0]
+        self.give_up_after = float(cfg.get("give_up_after_seconds", 24 * 3600))
+        self.outbox = Outbox(db_path)
         self.q: queue.Queue = queue.Queue(maxsize=100)
+        self._workers: dict[str, threading.Event] = {}
+        self._workers_lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True, name="notifier").start()
         log.info("notification channels: %s", [n for n, _ in self.channels] or "none")
+        # Messages left from before a reboot or power cut go out now.
+        self.outbox.forget_channels_except({n for n, _ in self.channels})
+        for name, ch in self.channels:
+            left = self.outbox.waiting(name)
+            if left:
+                log.info("%s: %d message(s) from before the restart still to send", name, left)
+                self._wake(name, ch)
 
     # AlertSink interface
     def alert_raised(self, alert, rule) -> None:
@@ -225,8 +341,12 @@ class Notifier:
             log.warning("could not fetch snapshot for %s: %s", camera, e)
             return None
 
+    def waiting(self) -> int:
+        """Messages not delivered yet (shown on the dashboard)."""
+        return self.outbox.waiting()
+
     def _worker(self) -> None:
-        """Prepare each alert once, then hand it to every channel's own queue.
+        """Prepare each alert once, then put it in every channel's outbox.
 
         Each channel has its own thread, so one slow or hung service (a
         WhatsApp outage, an unreachable webhook) can never delay alerts on the
@@ -234,45 +354,76 @@ class Notifier:
         """
         while True:
             event, alert, route = self.q.get()
-            wanted = route.get("channels")
-            channels = [(n, c) for n, c in self.channels if wanted is None or n in wanted]
-            if not channels:
-                log.warning("no configured channel for %s (rule asks for %s)", alert["rule_id"], wanted)
-                continue
-            text = self._text(event, alert)
-            snapshot = self._snapshot(alert["camera"]) if event == "raised" else None
-            for name, ch in channels:
-                to = route.get("to", {}).get(name)
-                try:
-                    self._channel_queue(name, ch).put_nowait((event, alert, text, snapshot, to))
-                except queue.Full:
-                    log.error("%s queue full; dropping %s for %s", name, event, alert["rule_id"])
+            try:
+                wanted = route.get("channels")
+                channels = [(n, c) for n, c in self.channels if wanted is None or n in wanted]
+                if not channels:
+                    log.warning("no configured channel for %s (rule asks for %s)", alert["rule_id"], wanted)
+                    continue
+                text = self._text(event, alert)
+                snapshot = self._snapshot(alert["camera"]) if event == "raised" else None
+                now = time.time()
+                for name, ch in channels:
+                    self.outbox.add(name, event, alert, text, route.get("to", {}).get(name), snapshot, now)
+                    self._wake(name, ch)
+            except Exception:
+                log.exception("could not prepare notification for %s", alert.get("rule_id"))
 
-    def _channel_queue(self, name: str, ch: Channel) -> queue.Queue:
-        queues = self.__dict__.setdefault("_queues", {})
-        if id(ch) not in queues:
-            q: queue.Queue = queue.Queue(maxsize=100)
-            queues[id(ch)] = q
-            threading.Thread(target=self._channel_worker, args=(name, ch, q), daemon=True,
-                             name=f"notify-{name}").start()
-        return queues[id(ch)]
+    def _wake(self, name: str, ch: Channel) -> None:
+        with self._workers_lock:
+            ev = self._workers.get(name)
+            if ev is None:
+                ev = self._workers[name] = threading.Event()
+                threading.Thread(target=self._channel_worker, args=(name, ch, ev), daemon=True,
+                                 name=f"notify-{name}").start()
+        ev.set()
 
-    def _channel_worker(self, name: str, ch: Channel, q: queue.Queue) -> None:
+    def _channel_worker(self, name: str, ch: Channel, ev: threading.Event) -> None:
         while True:
-            event, alert, text, snapshot, to = q.get()
-            for attempt in range(len(self.retry_delays) + 1):
-                try:
-                    if to:
-                        ch.send(event, alert, text, snapshot, to=to)
-                    else:
-                        ch.send(event, alert, text, snapshot)
-                    if attempt:
-                        log.info("%s notification delivered on retry %d", name, attempt)
-                    break
-                except Exception as e:
-                    log.error("%s notification failed (attempt %d): %s", name, attempt + 1, e)
-                    if attempt < len(self.retry_delays):
-                        time.sleep(self.retry_delays[attempt])
+            ev.clear()
+            try:
+                msg = self.outbox.first(name)
+            except Exception:
+                log.exception("%s: could not read the outbox", name)
+                ev.wait(5)
+                continue
+            if msg is None:
+                ev.wait(5)
+                continue
+            wait = msg["next_at"] - time.time()
+            if wait > 0:
+                ev.wait(min(wait, 5))
+                continue
+            self._attempt(name, ch, msg)
+
+    def _attempt(self, name: str, ch: Channel, msg: sqlite3.Row) -> None:
+        alert = json.loads(msg["alert"])
+        to = json.loads(msg["recipients"]) if msg["recipients"] else None
+        now = time.time()
+        age = now - msg["created_at"]
+        text = msg["text"]
+        if age > LATE_AFTER:
+            text = f"⏱ Sent {_ago(age)} late: the connection was down.\n{text}"
+        attempts = msg["attempts"] + 1
+        try:
+            if to:
+                ch.send(msg["event"], alert, text, msg["snapshot"], to=to)
             else:
-                log.error("%s notification for %s given up after %d attempts",
-                          name, alert["rule_id"], len(self.retry_delays) + 1)
+                ch.send(msg["event"], alert, text, msg["snapshot"])
+        except Exception as e:
+            if _permanent(e):
+                log.error("%s notification for %s refused (%s); not retrying", name, alert["rule_id"], e)
+                self.outbox.done(msg["id"])
+            elif age >= self.give_up_after:
+                log.error("%s notification for %s given up after %d attempts over %s",
+                          name, alert["rule_id"], attempts, _ago(age))
+                self.outbox.done(msg["id"])
+            else:
+                delay = self.retry_delays[min(attempts - 1, len(self.retry_delays) - 1)]
+                log.error("%s notification failed (attempt %d): %s; retrying in %.0f s", name, attempts, e, delay)
+                self.outbox.retry(msg["id"], attempts, now + delay)
+            return
+        self.outbox.done(msg["id"])
+        if attempts > 1:
+            log.info("%s notification delivered on retry %d%s", name, attempts - 1,
+                     f" ({_ago(age)} late)" if age > LATE_AFTER else "")

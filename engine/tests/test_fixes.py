@@ -150,14 +150,18 @@ def test_notification_retried_until_delivered():
     assert flaky.calls == 3  # failed, failed, delivered
 
 
-def test_notification_gives_up_eventually():
-    n = Notifier({"retry_delays": [0.01, 0.01]}, None)
-    flaky = FlakyChannel(fail_times=99)
+def test_notification_gives_up_only_when_too_old():
+    n = Notifier({"retry_delays": [0.01, 0.01], "give_up_after_seconds": 0.3}, None)
+    flaky = FlakyChannel(fail_times=10**6)
     n.channels = [("flaky", flaky)]
     from arivien.engine import Alert
     n.alert_raised(Alert("stock", "S", "restricted_zone", "critical", None, "m", time.time()), build_rule(STOCK))
-    time.sleep(0.5)
-    assert flaky.calls == 3  # 1 try + 2 retries, then stops
+    time.sleep(0.6)
+    stopped_at = flaky.calls
+    time.sleep(0.3)
+    assert stopped_at > 3  # kept trying past the old 5-attempt limit...
+    assert flaky.calls == stopped_at  # ...and stopped once the message was too old
+    assert n.waiting() == 0
 
 
 class HangingChannel:

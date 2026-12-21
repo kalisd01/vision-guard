@@ -36,6 +36,7 @@ tower:
 # ---------------------------------------------------------------------------
 notify:
   cooldown_seconds: 300                 # max one notification per rule per 5 min
+  give_up_after_seconds: 86400          # unsent messages are kept and retried this long (also across reboots)
   notify_on_clear: true
   attach_snapshot: true
   webhook:

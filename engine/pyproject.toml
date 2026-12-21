@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arivien-engine"
-version = "0.2.0"
+version = "0.2.1"
 description = "Arivien Vision alert engine: absence, restricted-zone and tray-check rules on top of Frigate"
 requires-python = ">=3.11"
 dependencies = [
