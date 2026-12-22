@@ -7,6 +7,8 @@ import json
 import os
 import queue
 import re
+import shutil
+import socket
 import threading
 import time
 import urllib.request
@@ -21,7 +23,10 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from waitress import serve
 
 from brain import Clip, Memory, MiniCPM
-from detector import ANIMALS, Detector, Tracker
+from detector import ANIMALS, Detector, Look, Motion, Tracker
+from people import Faces, People, decide
+from recorder import Clips, Recorder
+import vault
 
 HERE = Path(__file__).parent
 SLOTS = 8  # cameras; must match engine.yml
@@ -33,6 +38,7 @@ ap.add_argument("--engine", default="http://127.0.0.1:8080")
 ap.add_argument("--cpu", action="store_true")
 args = ap.parse_args()
 CONFIG = args.home / "cameras.json"
+SETTINGS = args.home / "settings.json"
 SNAPS = args.home / "snapshots"
 SNAPS.mkdir(parents=True, exist_ok=True)
 VEHICLES = {"bicycle", "car", "motorcycle", "bus", "truck"}
@@ -41,13 +47,14 @@ lock = threading.RLock()
 
 # ---------------------------------------------------------------- MQTT
 sent = {}
+watch = dict(ok=True, beat=time.time())  # is detection really running?
 bus = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="arivien-vision")
 bus.will_set("frigate/available", "offline", qos=1, retain=True)
 
 
 def on_connect(c, *_):
     c.subscribe("frigate/onConnect")
-    c.publish("frigate/available", "online", qos=1, retain=True)
+    c.publish("frigate/available", "online" if watch["ok"] else "offline", qos=1, retain=True)
     sent.clear()
 
 
@@ -62,9 +69,27 @@ def publish(topic, value):
 
 
 # ---------------------------------------------------------------- recognition
-clip = describer = None
+clip = describer = faces = None
 memory = Memory(args.home)
-to_name, to_describe = queue.Queue(12), queue.Queue(50)
+try:
+    settings = json.loads(SETTINGS.read_text())
+except (OSError, ValueError):
+    settings = {}
+# site: home and work recognise people; public keeps no faces at all.
+settings = dict(dict(site=None, limit_gb=3, visitors=True, sightings=True, report=False, phone_minutes=5), **settings)
+clips = Clips(args.home, settings["limit_gb"])
+people = People(args.home)
+to_name, to_describe, to_know = queue.Queue(12), queue.Queue(50), queue.Queue(12)
+
+
+def save_settings():
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings))
+    tmp.replace(SETTINGS)
+
+
+def knows():
+    return faces is not None and settings["site"] in ("home", "work")
 
 
 def crop_of(img, box, margin=0.06):
@@ -83,22 +108,43 @@ def finer(label, vec):
     return dict(name=(hit or kind)[0], taught=bool(hit)) if hit or kind else None
 
 
+def know_loop():
+    """Work out who each tracked person is, from several looks at their face."""
+    flushed = time.time()
+    while True:
+        cam, track, crop = to_know.get()
+        try:
+            look = faces.look(crop, upper=True) if knows() and cam.people else None
+            if look and decide(track, look, people, cam.slot, settings["visitors"]) == "visitor":
+                people.event("unknown", track["pid"], cam.slot)
+            elif track.get("pid") and people.seen(track["pid"], cam.slot):
+                people.event("arrived" if people.all[track["pid"]]["known"] else "unknown", track["pid"], cam.slot)
+            if time.time() - flushed > 20:
+                flushed = time.time()
+                people.flush()
+        except Exception as e:
+            print(f"[vision] recognising people: {e}", flush=True)
+
+
 def name_loop():
     """Name and remember tracked objects without slowing the live picture."""
     last = {}
     while True:
         camera, track, crop = to_name.get()
+        if track["label"] == "person" and not settings["sightings"]:
+            continue
         try:
             vec, label = clip.image(crop), track["label"]
             got = finer(label, vec)
             if got:
                 track["votes"] = track.get("votes", []) + [got["name"]]
                 track["name"] = max(set(track["votes"]), key=track["votes"].count)
-            if track["asks"] >= 2 and not track.get("saved") and (label == "person" or label in ANIMALS | VEHICLES or got):
+            if settings["sightings"] and track["asks"] >= 2 and not track.get("saved") and (label == "person" or label in ANIMALS | VEHICLES or got):
                 track["saved"] = True
-                old = last.get((camera, label))  # the same thing sitting still is saved once a minute
-                if not old or time.time() - old[0] > 60 or float(old[1] @ vec) < 0.9:
-                    last[camera, label] = (time.time(), vec)
+                key = camera, label, track.get("pid")
+                old = last.get(key)  # one picture per visit, not one after another
+                if not old or time.time() - old[0] > 600 or (not track.get("pid") and float(old[1] @ vec) < 0.85):
+                    last[key] = (time.time(), vec)
                     memory.add(camera, label, track.get("name"), crop, vec)
         except Exception as e:
             print(f"[vision] naming: {e}", flush=True)
@@ -122,19 +168,54 @@ def mask_url(src):
     return re.sub(r"//[^/@]*@", "//•••@", str(src))
 
 
+def cover(shapes, box, shape):
+    """How much of box (0 to 1) lies inside the drawn shapes."""
+    h, w = shape[:2]
+    k = 320 / w
+    m = np.zeros((max(1, int(h * k)), 320), np.uint8)
+    for z in shapes:
+        cv2.fillPoly(m, [(np.array(z) * [320, m.shape[0]]).astype(np.int32)], 1)
+    x0, y0, x1, y1 = (int(v * k) for v in box)
+    part = m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)]
+    return float(part.mean()) if part.size else 0.0
+
+
+def within(hours, now=None):
+    """True inside a daily period such as ["22:00", "06:00"]; None is all day."""
+    if not hours:
+        return True
+    now, (a, b) = now or time.strftime("%H:%M"), hours
+    return a <= now < b if a < b else now >= a or now < b
+
+
 class Camera:
-    def __init__(self, slot, name, source, zone=None, armed=True, animals=False):
+    def __init__(self, slot, name, source, zone=None, armed=True, animals=False, masks=None, record="alerts",
+                 dwell=0, hours=None, people=True):
         self.slot, self.name, self.source = slot, name, source
         self.zone, self.armed, self.animals = zone or FULL, armed, animals
         self.frame, self.frame_no, self.done_no = None, 0, 0
-        self.jpeg, self.raw, self.objects, self.inside = None, None, [], 0
+        self.shot, self.raw, self.objects, self.inside = None, None, [], 0
         self.online, self.error, self.fps = False, "Connecting…", 0.0
+        self.masks, self.record, self.dwell, self.hours = masks or [], record, dwell, hours
+        self.people = people
+        self.alarm, self.since, self.fails = False, None, 0  # alarm: something is where it must not be
+        self.motion, self.look, self.checked, self.begun = Motion(), Look(), 0, 0
+        self.every, self.before = 0.2, time.time()  # seconds between checks
         self.tracker, self.last, self.stop = Tracker(), 0, threading.Event()
+        self.recorder = Recorder(self, clips)
         threading.Thread(target=self.read, daemon=True).start()
 
     def saved(self):
-        return dict(slot=self.slot, name=self.name, source=self.source, zone=self.zone,
-                    armed=self.armed, animals=self.animals)
+        return dict(slot=self.slot, name=self.name, source=vault.lock(self.source), zone=self.zone,
+                    armed=self.armed, animals=self.animals, masks=self.masks, record=self.record,
+                    dwell=self.dwell, hours=self.hours, people=self.people)
+
+    def guarding(self):
+        return self.armed and within(self.hours)
+
+    def close(self):
+        self.stop.set()
+        self.recorder.stop.set()
 
     def open(self):
         if isinstance(self.source, int):
@@ -168,57 +249,92 @@ class Camera:
             self.stop.wait(wait)
             wait = min(wait * 2, 20)
 
-    def in_zone(self, box, shape):
-        """True when at least 15% of the object is inside the zone, so leaning
-        or stepping partly in counts, but brushing the edge does not."""
-        h, w = shape[:2]
-        k = 160 / w
-        m = np.zeros((max(1, int(h * k)), 160), np.uint8)
-        pts = (np.array(self.zone) * [160, m.shape[0]]).astype(np.int32)
-        cv2.fillPoly(m, [pts], 1)
-        x0, y0, x1, y1 = (int(v * k) for v in box)
-        part = m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)]
-        return part.size > 0 and part.mean() >= 0.15
+    def find(self, detect, img, t):
+        """What is in the picture. A picture in which nothing moved is only
+        checked once a second, which leaves the graphics card to busy cameras."""
+        moved = self.motion(img)
+        if not moved and t - self.checked < 1 and self.tracker.settled():
+            return self.tracker.still(t)
+        found, skipped = self.look(detect, img, moved, self.tracker.tracks)
+        self.checked = t
+        if self.masks:
+            found = [f for f in found if cover(self.masks, f[2], img.shape) < 0.6]
+        return self.tracker.update(found, t, skipped)
 
     def process(self, detect):
         img, self.done_no, t = self.frame, self.frame_no, time.time()
-        found = self.tracker.update(detect(img), t)
-        view, people, animals, objs = img.copy(), 0, 0, []
-        s = max(img.shape[1] / 1280, 0.5)
+        self.begun = t
+        found = self.find(detect, img, t)
+        folk, animals, objs, guard = 0, 0, [], self.guarding()
+        h, w = img.shape[:2]
+        know, phones = knows() and self.people, [o["box"] for o in found if o["label"] == "cell phone"]
+        step = min(t - self.before, 2)
         for o in found:
+            person, animal = o["label"] == "person", o["label"] in ANIMALS
             if clip and o.get("asks", 0) < 5 and t - o.get("asked", 0) > 0.7:
                 crop = crop_of(img, o["box"])
                 if min(crop.shape[:2]) > 24 and not to_name.full():
                     o["asks"], o["asked"] = o.get("asks", 0) + 1, t
                     to_name.put_nowait((self.name, o, crop.copy()))
-            hit = self.in_zone(o["box"], img.shape)
-            person, animal = o["label"] == "person", o["label"] in ANIMALS
-            bad = self.armed and hit and (person or (animal and self.animals))
-            people += person and hit
-            animals += animal and hit
-            colour = (60, 60, 240) if bad else (120, 200, 60) if person else (60, 180, 240) if animal else (170, 160, 150)
-            x0, y0, x1, y1 = map(int, o["box"])
-            cv2.rectangle(view, (x0, y0), (x1, y1), colour, max(1, round(2 * s)))
-            text = f'{o.get("name") or o["label"]} {o["score"]:.0%}'
-            (tw, th), _ = cv2.getTextSize(text, 0, 0.6 * s, max(1, round(1.5 * s)))
-            ty = y0 if y0 > th + 10 else y0 + th + 10
-            cv2.rectangle(view, (x0, ty - th - 10), (x0 + tw + 10, ty), colour, -1)
-            cv2.putText(view, text, (x0 + 5, ty - 6), 0, 0.6 * s, (20, 20, 20), max(1, round(1.5 * s)), cv2.LINE_AA)
-            objs.append(dict(label=o["label"], name=o.get("name"), score=round(o["score"], 2), inside=bool(hit)))
-        if view.shape[1] > 1280:
-            view = cv2.resize(view, (1280, int(view.shape[0] * 1280 / view.shape[1])))
-        self.jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
-        self.raw, self.objects = img, objs
-        self.inside = people if self.armed else 0
+            if person and know and t - o.get("looked", 0) > (2.5 if o.get("pid") else 0.4) and not to_know.full():
+                o["looked"] = t
+                to_know.put_nowait((self, o, crop_of(img, o["box"], 0.02).copy()))
+            who = people.all.get(o.get("pid")) if person and know else None
+            # 15% inside is enough, so leaning or stepping partly in counts,
+            # but brushing the edge does not.
+            hit = cover([self.zone], o["box"], img.shape) >= 0.15
+            if hit:
+                o["left"] = t
+                o.setdefault("entered", t)
+            elif t - o.get("left", 0) > 1.5:
+                o.pop("entered", None)
+            long = "entered" in o and t - o["entered"] >= self.dwell
+            # Give recognition three seconds before treating someone as unknown,
+            # and eight when it could be someone who is allowed here.
+            checking = person and know and not who and t - o["born"] < (
+                8 if people.allowed(o.get("maybe"), self.slot) else 3)
+            fine = who and people.allowed(who["id"], self.slot)
+            counts = hit and long and not checking and not fine
+            bad = guard and counts and (person or (animal and self.animals))
+            folk += person and counts
+            animals += animal and counts
+            if person and any(o["box"][0] <= (p[0] + p[2]) / 2 <= o["box"][2] and o["box"][1] <= (p[1] + p[3]) / 2 <= o["box"][3]
+                              for p in phones):
+                o["phone"] = t
+            calling = t - o.get("phone", 0) < 3
+            o["calls"] = o.get("calls", 0) + step if calling else 0
+            if who and who["known"] and settings["site"] == "work" and settings["report"]:
+                people.spend(who["id"], self.slot, step, step if calling else 0)
+                if o["calls"] > settings["phone_minutes"] * 60 and not o.get("told"):
+                    o["told"] = True
+                    people.event("phone", who["id"], self.slot, str(settings["phone_minutes"]))
+                elif not calling:
+                    o["told"] = False
+            x0, y0, x1, y1 = o["box"]
+            objs.append(dict(label=o["label"], name=who["name"] if who else o.get("name"), score=round(o["score"], 2),
+                             inside=bool(hit), bad=bool(bad), pid=who and who["id"], id=o["id"],
+                             who=None if not person or not know else "known" if who and who["known"] else
+                             "visitor" if who else "checking" if checking else "unknown",
+                             box=[round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]))
+        small = cv2.resize(img, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA) if w > 1280 else img
+        jpeg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        self.raw, self.objects, self.shot = img, objs, (jpeg, objs)  # picture and boxes always belong together
+        self.inside = folk if guard else 0
+        wrong = self.inside + (animals if guard and self.animals else 0)
+        self.since = (self.since or t) if wrong else None
+        self.alarm = bool(wrong) and t - self.since >= 0.4
         publish(f"cam{self.slot}_restricted/person", self.inside)
-        publish(f"cam{self.slot}_restricted/animal", animals if self.armed and self.animals else 0)
-        self.fps = 0.8 * self.fps + 0.2 / max(time.time() - getattr(self, "t_prev", t - 1), 1e-3)
-        self.t_prev = time.time()
+        publish(f"cam{self.slot}_restricted/animal", animals if guard and self.animals else 0)
+        self.every = 0.9 * self.every + 0.1 * min(t - self.before, 5)
+        self.before, self.fps = t, 1 / max(self.every, 1e-3)
 
     def public(self):
         return dict(slot=self.slot, name=self.name, kind="webcam" if isinstance(self.source, int) else "cctv",
                     source="Webcam" if isinstance(self.source, int) else mask_url(self.source),
                     zone=self.zone, armed=self.armed, animals=self.animals, online=self.live(),
+                    guarding=self.guarding(), masks=self.masks, record=self.record, dwell=self.dwell,
+                    hours=self.hours, people=self.people, recording=bool(self.recorder.open),
+                    warning="Detection is failing on this camera." if self.fails >= 20 else self.recorder.error,
                     error=self.error, objects=self.objects if self.live() else [], fps=round(self.fps, 1),
                     size=[self.frame.shape[1], self.frame.shape[0]] if self.frame is not None else None)
 
@@ -236,21 +352,47 @@ def save():
 
 
 def detect_loop(detect):
+    retry = 0
     while True:
-        worked = False
-        for c in list(cameras.values()):
-            publish(f"cam{c.slot}/classification/stream", "online" if c.live() else "offline")
+        worked, seen = False, list(cameras.values())
+        for c in seen:
+            publish(f"cam{c.slot}/classification/stream", "online" if c.live() and c.fails < 20 else "offline")
             if not c.live():  # never leave a stale count behind
-                c.objects, c.inside = [], 0
+                c.objects, c.inside, c.alarm, c.since = [], 0, False, None
                 publish(f"cam{c.slot}_restricted/person", 0)
                 publish(f"cam{c.slot}_restricted/animal", 0)
-            elif c.frame_no != c.done_no:
+            elif c.frame_no != c.done_no and time.time() - c.begun > 0.08:
                 try:
                     c.process(detect)
+                    c.fails = 0
                 except Exception as e:  # one bad frame must not stop the others
-                    print(f"[vision] {c.name}: {e}", flush=True)
+                    c.fails += 1
+                    if c.fails in (1, 20) or c.fails % 500 == 0:
+                        print(f"[vision] {c.name}: detection failed {c.fails} times: {e}", flush=True)
                 worked = True
+        live = [c for c in seen if c.live()]
+        if not live or any(c.fails < 20 for c in live):
+            watch["beat"] = time.time()
+        elif time.time() - retry > 10:  # nothing works any more: start the model again
+            retry = time.time()
+            try:
+                detect.load()
+                print("[vision] detector started again", flush=True)
+            except Exception as e:
+                print(f"[vision] detector could not start again: {e}", flush=True)
         time.sleep(0.005 if worked else 0.03)
+
+
+def watch_loop():
+    """Tell the engine when detection has stopped or hangs, so it raises an
+    alert. Without this the screen would look fine while nothing is watched."""
+    while True:
+        time.sleep(1)
+        ok = time.time() - watch["beat"] < 10
+        if ok != watch["ok"]:
+            watch["ok"] = ok
+            print("[vision] detection is", "running again" if ok else "NOT RUNNING", flush=True)
+            bus.publish("frigate/available", "online" if ok else "offline", qos=1, retain=True)
 
 
 # ---------------------------------------------------------------- engine
@@ -269,9 +411,13 @@ def engine_loop():
                 slot = re.match(r"cam(\d+)_", a["rule_id"])
                 cam = cameras.get(int(slot[1])) if slot else None
                 snap = SNAPS / f'{int(a["started_at"])}-{a["id"]}.jpg'
-                if (seen is None or a["id"] not in seen) and cam and cam.jpeg and cam.live() and not snap.exists():
+                if (seen is None or a["id"] not in seen) and cam and cam.shot and cam.live() and not snap.exists():
+                    raw, objs = cam.raw, cam.objects
                     if memory.room():
-                        snap.write_bytes(cam.jpeg)
+                        snap.write_bytes(drawn(raw, objs))
+                    names = [o["name"] for o in objs if o["bad"] and o["who"] in ("known", "visitor")]
+                    if names or knows():
+                        memory.note(snap.stem + "#who", json.dumps(names))
                     if describer and cam.raw is not None and not to_describe.full():
                         to_describe.put_nowait((snap.stem, cam.raw.copy()))
             seen = ids
@@ -284,6 +430,19 @@ def engine_loop():
         time.sleep(0.4)
 
 
+def drawn(img, objs):
+    """A JPEG of the picture with boxes, for alert pictures."""
+    view, (h, w) = img.copy(), img.shape[:2]
+    s = max(w / 1280, 0.5)
+    for o in objs:
+        x0, y0, x1, y1 = (int(v * k) for v, k in zip(o["box"], (w, h, w, h)))
+        colour = (60, 60, 240) if o["bad"] else (170, 170, 170)
+        cv2.rectangle(view, (x0, y0), (x1, y1), colour, max(1, round((3 if o["bad"] else 1) * s)))
+    if w > 1280:
+        view = cv2.resize(view, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA)
+    return cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+
+
 def describe(a):
     m = re.match(r"cam(\d+)_(\w+)", a["rule_id"])
     cam = cameras.get(int(m[1])) if m else None
@@ -291,16 +450,23 @@ def describe(a):
                 offline="Camera offline",
                 frigate_offline="Detection stopped, no cameras watched").get(m[2] if m else a["rule_id"], a["rule_name"])
     snap = f'{int(a["started_at"])}-{a["id"]}.jpg'
+    names = memory.note(snap[:-4] + "#who") if m and m[2] == "person" else None
+    if names is not None:
+        names = json.loads(names)
+        what = f"{' and '.join(names)} in restricted area" if names else "Unknown person in restricted area"
     return dict(id=a["id"], what=what, camera=cam.name if cam else (f"Camera {m[1]}" if m else "System"),
                 slot=int(m[1]) if m else None, severity=a["severity"], started=a["started_at"],
-                ended=a["ended_at"], acked=a["acked_at"], text=memory.note(snap[:-4]), snapshot=snap if (SNAPS / snap).exists() else None)
+                ended=a["ended_at"], clip=clips.around(int(m[1]), a["started_at"]) if m and m[2] != "offline" else None,
+                acked=a["acked_at"], text=memory.note(snap[:-4]), snapshot=snap if (SNAPS / snap).exists() else None)
 
 
 # ---------------------------------------------------------------- web
 web = Flask(__name__, static_folder=None)
 web.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
-PATHS = dict(hikvision="/Streaming/Channels/102", dahua="/cam/realmonitor?channel=1&subtype=1",
-             tapo="/stream2", generic="/")
+PATHS = {("hikvision", False): "/Streaming/Channels/102", ("hikvision", True): "/Streaming/Channels/101",
+         ("dahua", False): "/cam/realmonitor?channel=1&subtype=1",
+         ("dahua", True): "/cam/realmonitor?channel=1&subtype=0",
+         ("tapo", False): "/stream2", ("tapo", True): "/stream1"}
 
 
 @web.before_request
@@ -311,9 +477,24 @@ def guard():
         abort(403)
 
 
+@web.errorhandler(ValueError)
+@web.errorhandler(TypeError)
+@web.errorhandler(KeyError)
+def wrong_input(e):
+    print(f"[vision] {request.path}: {e!r}", flush=True)
+    return jsonify(error="That value is not valid."), 400
+
+
 @web.get("/")
 def index():
-    return send_from_directory(HERE, "index.html")
+    return send_from_directory(HERE, "index.html", max_age=0)
+
+
+@web.get("/ui.<ext>")
+def ui(ext):
+    if ext not in ("css", "js"):
+        abort(404)
+    return send_from_directory(HERE, "ui." + ext, max_age=0)
 
 
 @web.get("/api/state")
@@ -321,16 +502,21 @@ def state():
     e = engine
     with lock:
         return jsonify(cameras=[c.public() for c in cameras.values()], device=detector.device,
-                       engine=e["up"], active=[describe(a) for a in e.get("active", [])],
+                       engine=e["up"], detecting=watch["ok"], site=settings["site"], knows=knows(),
+                       events=people.events(30) if knows() else [], active=[describe(a) for a in e.get("active", [])],
                        history=[describe(a) for a in e.get("history", [])][:40])
 
 
 @web.get("/api/cameras/<int:slot>/frame.jpg")
 def frame(slot):
+    """The clean picture, with what is in it in a header, so the page can draw
+    sharp labels that match exactly this picture."""
     c = cameras.get(slot)
-    if not c or not c.jpeg or not c.live():
+    if not c or not c.shot or not c.live():
         abort(404)
-    return Response(c.jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    jpeg, objs = c.shot
+    return Response(jpeg, mimetype="image/jpeg", headers={
+        "Cache-Control": "no-store", "X-Objects": base64.b64encode(json.dumps(objs).encode()).decode()})
 
 
 @web.get("/snapshots/<name>")
@@ -344,6 +530,8 @@ def add():
     name = str(d.get("name", "")).strip()[:40]
     if d.get("kind") == "webcam":
         source = int(d.get("index", 0))
+        if not 0 <= source <= 9:
+            raise ValueError("webcam number")
     elif d.get("url"):
         source = str(d["url"]).strip()
         if urlsplit(source).scheme not in ("rtsp", "rtsps", "http", "https"):
@@ -354,7 +542,7 @@ def add():
             return jsonify(error="Enter the camera's IP address, for example 192.168.1.64"), 400
         user = quote(str(d.get("user", "")), safe="")
         login = f'{user}:{quote(str(d.get("password", "")), safe="")}@' if user else ""
-        source = f'rtsp://{login}{host if ":" in host else host + ":554"}{PATHS.get(d.get("brand"), "/")}'
+        source = f'rtsp://{login}{host if ":" in host else host + ":554"}{PATHS.get((d.get("brand"), bool(d.get("sharp"))), "/")}'
     with lock:
         if any(c.source == source for c in cameras.values()):
             return jsonify(error="That camera is already added."), 400
@@ -366,17 +554,37 @@ def add():
     return jsonify(slot=slot)
 
 
+def shape(points):
+    z = [[float(x), float(y)] for x, y in points]
+    if not 3 <= len(z) <= 20 or not all(-0.01 <= v <= 1.01 for p in z for v in p):
+        raise ValueError("a shape needs 3 to 20 corners inside the picture")
+    return [[min(1, max(0, v)) for v in p] for p in z]
+
+
 @web.post("/api/cameras/<int:slot>")
 def change(slot):
     d = request.get_json()
     with lock:
         c = cameras.get(slot) or abort(404)
+        new = {}
         if "zone" in d:
-            z = [[min(1, max(0, float(x))), min(1, max(0, float(y)))] for x, y in d["zone"]]
-            if not 3 <= len(z) <= 20:
-                return jsonify(error="A zone needs at least 3 corners."), 400
-            c.zone = z
-        for k in ("armed", "animals"):
+            new["zone"] = shape(d["zone"])
+        if "masks" in d:
+            new["masks"] = [shape(z) for z in d["masks"]][:10]
+        if "record" in d:
+            if d["record"] not in ("off", "alerts", "always"):
+                raise ValueError("record")
+            new["record"] = d["record"]
+        if "dwell" in d:
+            new["dwell"] = min(3600, max(0, int(d["dwell"])))
+        if "hours" in d:
+            if d["hours"] and not (len(d["hours"]) == 2 and d["hours"][0] != d["hours"][1]
+                                   and all(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(x)) for x in d["hours"])):
+                return jsonify(error="Give a different start and end time."), 400
+            new["hours"] = d["hours"] or None
+        for k, v in new.items():  # only once everything has been checked
+            setattr(c, k, v)
+        for k in ("armed", "animals", "people"):
             if k in d:
                 setattr(c, k, bool(d[k]))
         if d.get("name"):
@@ -389,7 +597,7 @@ def change(slot):
 def remove(slot):
     with lock:
         c = cameras.pop(slot, None) or abort(404)
-        c.stop.set()
+        c.close()
         save()
     publish(f"cam{slot}_restricted/person", 0)
     publish(f"cam{slot}_restricted/animal", 0)
@@ -460,7 +668,7 @@ def teach():
         found = detector(img, 0.4)
         things = [o for o in found if o[0] != "person"]
         if not things:
-            problems.append(f"{f.filename}: " + ("only a person was found. Teaching specific people is not supported."
+            problems.append(f"{f.filename}: " + ("only a person was found. Add people on the People screen."
                                                  if found else "nothing clear was found. Try a closer picture."))
             continue
         # An animal or vehicle is almost always the subject, not the sofa it is on.
@@ -510,6 +718,194 @@ def forget():
     return jsonify(ok=True)
 
 
+@web.get("/api/settings")
+def get_settings():
+    return jsonify(**settings, faces=faces is not None)
+
+
+@web.post("/api/settings")
+def set_settings():
+    d = request.get_json()
+    if d.get("site", "home") not in ("home", "work", "public"):
+        raise ValueError("site")
+    minutes = int(d.get("phone_minutes", settings["phone_minutes"]))
+    if not 1 <= minutes <= 120:
+        raise ValueError("phone_minutes")
+    if d.get("report") and not settings["report"] and not d.get("told"):
+        return jsonify(error="Confirm that your staff have been told about this first."), 400
+    settings.update({k: d[k] for k in ("site",) if k in d}, phone_minutes=minutes,
+                    **{k: bool(d[k]) for k in ("visitors", "sightings", "report") if k in d})
+    save_settings()
+    if settings["site"] == "public":  # no face data of passers-by is kept
+        people.drop_visitors()
+    return jsonify(ok=True)
+
+
+# ---- people
+def places_of(value):
+    """None means everywhere; otherwise a list of camera numbers."""
+    return None if value is None else sorted({int(v) for v in value if 1 <= int(v) <= SLOTS})
+
+
+def looks_in(files):
+    good, problems = [], []
+    for f in files[:20]:
+        try:
+            look = faces.look(picture(f))
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        if not look:
+            problems.append(f"{f.filename}: no face found. Use a clear picture from the front.")
+        elif look["wide"] < 60:
+            problems.append(f"{f.filename}: the face is too small. Use a closer picture.")
+        else:
+            good.append(look)
+    # Every picture must show the same person as most of the others do.
+    if len(good) > 1:
+        v = np.stack([g["vec"] for g in good])
+        near = [(row >= 0.36).sum() * 2 > len(good) for row in v @ v.T]
+        if not all(near):
+            problems.append("Some pictures show someone else and were left out." if any(near)
+                            else "These pictures do not look like the same person.")
+        good = [g for g, ok in zip(good, near) if ok]
+    return [(g["vec"], g["pic"]) for g in good], problems
+
+
+@web.get("/api/people")
+def people_list():
+    rows = sorted(people.all.values(), key=lambda p: (-p["known"], p["name"].lower() if p["known"] else -(p["last"] or 0)))
+    return jsonify([{k: p[k] for k in ("id", "name", "role", "known", "places", "first", "last", "slot", "visits")}
+                    | dict(pictures=people.owner.count(p["id"])) for p in rows])
+
+
+@web.post("/api/people")
+def people_add():
+    f = request.form
+    name = f.get("name", "").strip()[:60]
+    if not name:
+        return jsonify(error="Enter a name."), 400
+    if f.get("agreed") != "1":
+        return jsonify(error="Confirm that this person agreed to be recognised."), 400
+    if any(p["known"] and p["name"].lower() == name.lower() for p in people.all.values()):
+        return jsonify(error=f"{name} is already in the list. Open them to add pictures."), 400
+    if faces is None:
+        return jsonify(error="The face models are missing. Run install.bat again."), 503
+    looks, problems = looks_in(request.files.getlist("photos"))
+    if not looks:
+        return jsonify(error="\n".join(problems) or "Choose at least one picture."), 400
+    twin, _ = people.match(looks[0][0])
+    if twin and people.all[twin]["known"]:
+        return jsonify(error=f"This looks like {people.all[twin]['name']}, who is already in the list."), 400
+    places = places_of(json.loads(f.get("places", "null")))
+    if twin:  # they were numbered as a visitor before
+        people.learn(twin, looks)
+        pid = people.change(twin, name=name, role=f.get("role", "").strip()[:60], known=1, places=places, agreed=time.time())
+    else:
+        pid = people.add(name, looks, f.get("role", "").strip()[:60], places)
+    return jsonify(id=pid, learned=len(looks), problems=problems)
+
+
+@web.post("/api/people/<int:pid>")
+def people_change(pid):
+    p, d = people.all.get(pid) or abort(404), request.get_json()
+    new = {}
+    if "places" in d:
+        new["places"] = places_of(d["places"])
+    if "role" in d:
+        new["role"] = str(d["role"]).strip()[:60]
+    if str(d.get("name", "")).strip():
+        new["name"] = str(d["name"]).strip()[:60]
+    if not p["known"]:
+        if "name" not in new or new["name"] == p["name"]:
+            return jsonify(error="Enter this person's name."), 400
+        if not d.get("agreed"):
+            return jsonify(error="Confirm that this person agreed to be recognised."), 400
+        new.update(known=1, agreed=time.time())
+    return jsonify(id=people.change(pid, **new))
+
+
+@web.post("/api/people/<int:pid>/photos")
+def people_photos(pid):
+    p = people.all.get(pid) or abort(404)
+    looks, problems = looks_in(request.files.getlist("photos"))
+    for vec, _ in looks:
+        other, _ = people.match(vec)
+        if other and other != pid and people.all[other]["known"]:
+            return jsonify(error=f"A picture looks like {people.all[other]['name']}, not {p['name']}."), 400
+    if not looks:
+        return jsonify(error="\n".join(problems) or "Choose at least one picture."), 400
+    people.learn(pid, looks)
+    return jsonify(learned=len(looks), problems=problems)
+
+
+@web.delete("/api/people/<int:pid>")
+def people_drop(pid):
+    people.drop(pid)
+    return jsonify(ok=True)
+
+
+@web.post("/api/people/forget-visitors")
+def people_forget():
+    people.drop_visitors()
+    return jsonify(ok=True)
+
+
+@web.get("/faces/<int:pid>.jpg")
+def face_pic(pid):
+    return Response(people.pic(pid) or abort(404), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@web.get("/api/report")
+def report():
+    day = request.args.get("day") or time.strftime("%Y-%m-%d")
+    time.strptime(day, "%Y-%m-%d")
+    return jsonify(day=day, on=settings["report"], rows=people.report(day))
+
+
+@web.get("/api/clips")
+def clip_list():
+    slot, kind, day = request.args.get("slot", type=int), request.args.get("kind"), request.args.get("day")
+    a = time.mktime(time.strptime(day, "%Y-%m-%d")) if day else 0
+    rows = [c for c in clips.all if (not slot or c["slot"] == slot) and (not kind or c["kind"] == kind)
+            and (not day or a <= c["start"] < a + 86400)]
+    return jsonify(clips=rows[:200], more=max(0, len(rows) - 200), used=clips.used(), limit=clips.limit,
+                   free=shutil.disk_usage(clips.dir).free)
+
+
+@web.post("/api/clips/limit")
+def clip_limit():
+    gb = float(request.get_json()["gb"])
+    if not 0.5 <= gb <= 20000:
+        raise ValueError("limit")
+    settings["limit_gb"], clips.limit = gb, gb * 1e9
+    save_settings()
+    threading.Thread(target=clips.tidy, daemon=True).start()
+    return jsonify(ok=True)
+
+
+@web.post("/api/clips/<int:i>")
+def clip_keep(i):
+    clips.keep(i, bool(request.get_json().get("keep")))
+    return jsonify(ok=True)
+
+
+@web.delete("/api/clips/<int:i>")
+def clip_drop(i):
+    if not clips.drop(i):
+        return jsonify(error="That video is being played. Close it and try again."), 409
+    return jsonify(ok=True)
+
+
+@web.get("/clips/<int:i>.<ext>")
+def clip_file(i, ext):
+    c = next((c for c in clips.all if c["id"] == i), None)
+    if not c or ext not in ("mp4", "jpg"):
+        abort(404)
+    name = re.sub(r"[^\w-]+", "-", c["camera"]) + time.strftime("-%Y-%m-%d-%H%M%S.", time.localtime(c["start"])) + ext
+    return send_from_directory(clips.dir, f"{i}.{ext}", as_attachment="download" in request.args, download_name=name)
+
+
 @web.post("/api/ack")
 def ack():
     r = urllib.request.Request(args.engine + "/api/ack", method="POST", headers={"X-Arivien-Action": "1"})
@@ -517,23 +913,48 @@ def ack():
     return jsonify(ok=True)
 
 
+def load_cameras():
+    if not CONFIG.exists():
+        cameras[1] = Camera(1, "Webcam", 0)
+        return save()
+    try:
+        rows = json.loads(CONFIG.read_text())
+    except ValueError:  # keep the damaged file for repair instead of losing it
+        CONFIG.replace(CONFIG.with_suffix(".damaged"))
+        print("[vision] cameras.json was damaged, kept as cameras.damaged. Add your cameras again.", flush=True)
+        return
+    readable = True
+    for d in rows:
+        try:
+            d["source"] = vault.unlock(d["source"])
+        except OSError:  # copied from another PC or Windows user
+            print(f"[vision] {d['name']}: saved address cannot be read here. Remove and add it again.", flush=True)
+            d["source"], readable = "rtsp://unreadable", False
+        cameras[d["slot"]] = Camera(**d)
+    if readable:
+        save()  # also encrypts passwords saved by older versions
+
+
 if __name__ == "__main__":
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", args.port)) == 0:
+            raise SystemExit(f"Arivien is already running: http://localhost:{args.port}")
     detector = Detector(args.model or args.home / "models" / "rfdetr_m.onnx", args.cpu)
     print(f"[vision] detector ready on {detector.device}", flush=True)
     clip = Clip(args.home / "models" / "clip", not args.cpu)
+    try:
+        faces = Faces(args.home / "models" / "face")
+    except cv2.error:
+        print("[vision] face models missing, people are not recognised. Run install.bat again.", flush=True)
     describer = MiniCPM(args.home)
     print("[vision] recognition ready, MiniCPM-V loading", flush=True)
-    for job in (name_loop, describe_loop):
+    for job in (name_loop, describe_loop, know_loop):
         threading.Thread(target=job, daemon=True).start()
-    if CONFIG.exists():
-        for d in json.loads(CONFIG.read_text()):
-            cameras[d["slot"]] = Camera(**d)
-    else:
-        cameras[1] = Camera(1, "Webcam", 0)
-        save()
+    load_cameras()
     bus.connect_async("127.0.0.1", 1883)
     bus.loop_start()
     threading.Thread(target=detect_loop, args=(detector,), daemon=True).start()
     threading.Thread(target=engine_loop, daemon=True).start()
+    threading.Thread(target=watch_loop, daemon=True).start()
     print(f"[vision] live screen: http://localhost:{args.port}", flush=True)
     serve(web, host="127.0.0.1", port=args.port, threads=16, _quiet=True)

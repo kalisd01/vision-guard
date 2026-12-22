@@ -6,3 +6,5 @@ flask
 waitress
 # 1.0.0 on PyPI is an unfinished rewrite without encode()
 tokenizers==0.22.2
+# video recording (bundles FFmpeg)
+av==19.1.0

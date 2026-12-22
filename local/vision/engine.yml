@@ -4,6 +4,8 @@ site_name: "Arivien Vision"
 timezone: Asia/Kolkata
 database: __DB__
 mqtt: { host: 127.0.0.1, port: 1883, topic_prefix: frigate }
+# The engine's own page (port 8080) is for technicians; its button leads to the cameras.
+frigate: { ui_url: "http://localhost:8090" }
 tower: { driver: mock, buzzer_seconds: 5 }
 frigate_offline: { enabled: true, trigger_after: 15, startup_grace: 60 }
 broker_link: { enabled: true, trigger_after: 30 }

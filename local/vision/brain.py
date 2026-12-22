@@ -9,7 +9,6 @@ import atexit
 import base64
 import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
@@ -17,7 +16,6 @@ import subprocess
 import threading
 import time
 import urllib.request
-from pathlib import Path
 
 import cv2
 import numpy as np

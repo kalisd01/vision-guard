@@ -32,7 +32,7 @@ sleep 1
 if [ "$MODE" != vision ]; then
   "$CARGO_TARGET_DIR/release/arivien-simulate" --host 127.0.0.1 --loop &
 fi
-echo "Dashboard: http://localhost:8080"
+if [ "$MODE" = vision ]; then echo "Alert engine is running. Open the cameras at http://localhost:8090"; else echo "Dashboard: http://localhost:8080"; fi
 wait -n
 echo "One of the processes stopped; shutting down." >&2
 exit 1

@@ -43,6 +43,8 @@ $files = @(
     @('models\clip\vision.onnx', "$clip/onnx/vision_model_fp16.onnx", '3e261924f7d66d04f10bb131f7f212162d9ee82199544771aa2dd318bb7e2b7b'),
     @('models\clip\text.onnx', "$clip/onnx/text_model_fp16.onnx", '9e423931894ecbfc018894006883082edf010fce63f9cba02ffb6659582d8101'),
     @('models\clip\tokenizer.json', "$clip/tokenizer.json", '72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85'),
+    @('models\face\find.onnx', "$hf/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx", '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'),
+    @('models\face\know.onnx', "$hf/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx", '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79'),
     @('models\minicpm\model.gguf', "$mini/MiniCPM-V-4_7-1B-Q4_K_M.gguf", 'f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d'),
     @('models\minicpm\eyes.gguf', "$mini/mmproj-model-f16.gguf", 'fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900'),
     @('runner\r.zip', 'https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip', '77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07')

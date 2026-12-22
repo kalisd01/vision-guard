@@ -7,9 +7,12 @@ Everything runs on this computer. Screen: http://localhost:8090
 | Part | Used for |
 |---|---|
 | RF-DETR medium | Live detection (80 kinds of things) |
+| YuNet and SFace | Finding and recognising faces |
 | CLIP ViT-B/16 | Search in plain words, bird types, things you teach it |
 | MiniCPM-V 4.7 1B | Alert descriptions and questions about a picture |
 | Arivien engine | Alert rules, tower light, alert log |
+
+| H.264 recording (PyAV) | Alert videos and optional non-stop recording |
 
 Alerts depend only on RF-DETR and fixed rules, never on MiniCPM-V.
 
@@ -17,7 +20,7 @@ Alerts depend only on RF-DETR and fixed rules, never on MiniCPM-V.
 
 You need Windows 10 or 11, about 5 GB of free disk space, a webcam or CCTV
 camera, and ideally a graphics card with 4 GB of memory. Without one it still
-runs, but slowly.
+runs, but slowly: about 2 checks a second in total, shared by all cameras.
 
 1. Install [Python 3.13](https://www.python.org/downloads/) if you don't have it.
 2. Install WSL Ubuntu if you don't have it: open PowerShell as administrator,
@@ -29,8 +32,14 @@ runs, but slowly.
 5. Double-click **start.bat**. The page opens at http://localhost:8090.
    MiniCPM-V needs up to a minute more before it answers questions.
 
-Your webcam starts as a restricted area, so an alert as soon as you appear is
-correct. To stop, close the two Arivien windows.
+The first start asks whether this is a home, a workplace or a public place. Your
+webcam starts as a restricted area, so an alert as soon as you appear is correct
+until you name yourself on the People screen.
+
+Already installed an older version? Get the new code with `git pull` and run
+**install.bat** once more; it only downloads what is new.
+
+Port 8080 is the alert engine's own page for technicians. It has no camera picture. To stop, close the two Arivien windows.
 
 If Windows warns about the .bat files, you can read them first: they only run
 `install.ps1`, `setup-engine.sh`, `run-demo.sh` and `vision/app.py` from here.
@@ -50,25 +59,77 @@ camera addresses or passwords.
 Delete the `arivien-webcam` folder in your Windows user folder, and
 `~/arivien-run` inside Ubuntu.
 
+## People
+
+- **Home** and **Workplace** recognise faces. **Public place** recognises nobody
+  and keeps no face data; restricted areas still work.
+- Each person has one ID. A stranger becomes "Visitor 12" and keeps that number
+  when they return. Name them once and every camera knows them.
+- For each person, choose where they may be. People allowed in a restricted area
+  do not raise an alert there. Strangers, and people in the wrong place, do.
+  Someone whose face is not seen counts as unknown after 3 seconds.
+- **Time report** (Workplace, off at first): time on camera and time with a phone
+  in view, per named person. It cannot tell whether someone is working.
+
+Measured on public research photos, averaging several looks at faces 35 to 60
+pixels wide: all 50 enrolled people were recognised, also in dim light, and none
+of 201 strangers was mistaken for them. Real cameras are harder: high angles,
+masks, helmets and faces under 30 pixels are often not recognised. Accuracy can
+differ between groups of people, so test with your own.
+
+**Do not open a door on a face alone.** A photo or phone screen held up to the
+camera can pass for the person.
+
+**Law:** face data is sensitive in most countries (GDPR in Europe, the DPDP Act
+in India). Tell people, get their agreement, and check the rules on monitoring
+staff before switching this on.
+
+## What each camera can do
+
+- **Draw area:** the restricted area. **Ignore area:** a TV, poster or road that
+  should never count.
+- Click a camera to open it. There you set restricted hours (for example 22:00 to 06:00), how long someone
+  must stay before an alert, and what to record.
+- **Recordings:** every alert is saved from 5 seconds before to 5 seconds after,
+  up to 2 minutes. Non-stop recording is off until you choose it. The oldest
+  video is deleted at the limit you set (3 GB at first); **Keep** protects one.
+- **Far-away people:** in pictures 700 pixels or taller, a second look zooms in
+  where something moved. Choose the **Sharp** picture when adding a CCTV camera
+  to use it.
+- If detection stops or fails, an alert is raised and it tries to restart itself.
+
+## Compared with Frigate
+
+[Frigate](https://github.com/blakeblackshear/frigate) (MIT) is the more mature
+choice for a dedicated Linux box with many cameras, and the Arivien engine works
+with it (see the main README). This screen suits one Windows PC. Not here yet:
+logins and viewing from other devices, sound detection, number plates, camera
+movement (PTZ), and recording the camera's original video without re-encoding.
+
 ## Known limits
 
 - Not yet tested with a real CCTV camera.
 - MiniCPM-V can be wrong or make things up. Do not use it for safety decisions.
 - Taught names work best for dogs, birds and objects. Different cats look very
-  alike to the model. Teaching specific people is deliberately not supported.
+  alike to the model. People have their own screen.
 - No helmet or vest alerts. Those need a specially trained model.
 - Two models must never use the graphics card at once from the same program
   (DirectML crashes the NVIDIA driver); `detector.GPU` guards this.
 
 ## Privacy
 
-Alert pictures (latest 300) and sightings of people, animals and vehicles
-(latest 3,000) are saved in `~/arivien-webcam`. Camera addresses, **including
-CCTV passwords, are stored there unencrypted** in `cameras.json`. The screen only
-opens on the computer it runs on. Check local rules before filming people.
+Alert pictures (latest 300), recordings, and sightings of people, animals and
+vehicles (latest 3,000) are saved in `~/arivien-webcam`. They are not encrypted.
+Face data and camera passwords are, for this Windows user only. Visitors are
+deleted after 30 days without a visit, time reports after 90. Deleting a person
+deletes their face data, times and history. The screen only opens on the
+computer it runs on. Check local rules before filming people, and tell them.
 
 ## Accuracy tests
 
 `evaluate.py` and `evaluate_brain.py` score the models on COCO val2017 photos.
 They need `instances_val2017.json` in `~/arivien-webcam/eval/annotations`; run
 `evaluate.py` first, as it downloads the photos.
+
+`python -m unittest discover -s local/vision` runs quick checks of tracking,
+recording, recognising people and encryption, without a camera or models.
