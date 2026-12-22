@@ -96,7 +96,41 @@ class Look:
     them are missed there. With several spots, each check takes the next one."""
 
     def __init__(self):
-        self.turn = 0
+        self.turn = self.held = 0
+        self.looked, self.gone = 0, {}  # last look for carried pets; pets not found again
+
+    def carried(self, detect, img, found, tracks, now):
+        """A parrot on a shoulder or a cat in someone's arms is often missed in
+        the whole picture, so look closely at one person now and then. Returns
+        the ids of pets that need not be seen in this check."""
+        h, w = img.shape[:2]
+        folk = []
+        for label, score, (x0, y0, x1, y1) in found:
+            if label == "person" and score >= 0.5 and min(x1 - x0, y1 - y0) >= 90:
+                mx, my = 0.15 * (x1 - x0), 0.08 * (y1 - y0)
+                folk.append((int(max(0, x0 - mx)), int(max(0, y0 - my)), int(min(w, x1 + mx)), int(min(h, y1 + my))))
+
+        def inside(box, a):
+            return a[0] <= (box[0] + box[2]) / 2 <= a[2] and a[1] <= (box[1] + box[3]) / 2 <= a[3]
+
+        def seen(t):
+            return any(f[0] == t["label"] and iou(f[2], t["box"]) > 0.2 for f in found)
+        pets = [t for t in tracks if t["label"] in ANIMALS and any(inside(t["box"], a) for a in folk)]
+        if folk and now - self.looked >= 0.6:
+            self.looked = now
+            self.held += 1
+            area = folk[self.held % len(folk)]
+            for label, score, b in detect(img[area[1]:area[3], area[0]:area[2]], 0.6):
+                box = (b[0] + area[0], b[1] + area[1], b[2] + area[0], b[3] + area[1])
+                if label in ANIMALS and not any(iou(f[2], box) > 0.5 and f[0] in ANIMALS for f in found):
+                    found.append((label, score, box))
+            for t in pets:
+                if seen(t):
+                    self.gone.pop(t["id"], None)
+                elif inside(t["box"], area):
+                    self.gone[t["id"]] = self.gone.get(t["id"], 0) + 1
+        self.gone = {t["id"]: self.gone[t["id"]] for t in tracks if t["id"] in self.gone}
+        return {t["id"] for t in pets if not seen(t) and self.gone.get(t["id"], 0) < 2}
 
     def spots(self, shape, moved, tracks):
         """Square close-ups that together cover everything small."""
@@ -118,10 +152,11 @@ class Look:
             out.append((x, y, side))
         return out
 
-    def __call__(self, detect, img, moved=(), tracks=(), conf=0.4):
+    def __call__(self, detect, img, moved=(), tracks=(), conf=0.4, now=None):
         """Return what was found, and the ids of followed things that were too
         small to judge this time because their spot was not looked at."""
-        found, spots, small_missed = detect(img, conf), self.spots(img.shape, moved, tracks), set()
+        found, spots = detect(img, conf), self.spots(img.shape, moved, tracks)
+        small_missed = self.carried(detect, img, found, tracks, now) if now is not None else set()
         if not spots:
             return found, small_missed
         self.turn += 1

@@ -83,6 +83,24 @@ class Looking(unittest.TestCase):
             look(lambda im, conf: seen.add((im.shape, im.__array_interface__["data"][0])) or [], np.zeros((1080, 1920, 3), np.uint8), moved)
         self.assertEqual(len(seen), 4)  # the whole view and three close-ups
 
+    def test_parrot_on_a_shoulder_is_followed_and_let_go(self):
+        look, tr, img, there, looks = Look(), Tracker(), np.zeros((720, 1280, 3), np.uint8), True, []
+
+        def detect(im, conf):
+            if im.shape[1] == 1280:
+                return [("person", 0.9, (400, 200, 700, 700))]
+            looks.append(1)
+            return [("bird", 0.9, (30, 60, 90, 130))] if there else []
+        seen = []
+        for i in range(80):
+            there = i < 40
+            found, skipped = look(detect, img, (), tr.tracks, now=100 + i / 10)
+            seen.append("bird" in [t["label"] for t in tr.update(found, 100 + i / 10, skipped)])
+        self.assertLessEqual(seen.index(True), 7)       # within 0.7 s
+        self.assertTrue(all(seen[7:40]))                # no flicker between looks
+        self.assertFalse(any(seen[65:]))                # gone soon after it left
+        self.assertLessEqual(len(looks), 14)            # not in every check
+
     def test_motion(self):
         m, a = Motion(), np.zeros((720, 1280, 3), np.uint8)
         m(a)

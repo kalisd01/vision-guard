@@ -1,5 +1,5 @@
 # Engine config for the live screen (app.py). run-demo.sh fills in the database
-# path. Eight camera places; app.py publishes counts for the ones in use.
+# path. Sixteen camera places; app.py publishes counts for the ones in use.
 site_name: "Arivien Vision"
 timezone: Asia/Kolkata
 database: __DB__
@@ -34,3 +34,27 @@ rules:
   - { id: cam8_person, name: "Camera 8: person in restricted area", type: restricted_zone, camera: cam8, zone: cam8_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
   - { id: cam8_animal, name: "Camera 8: animal in restricted area", type: restricted_zone, camera: cam8, zone: cam8_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
   - { id: cam8_offline, name: "Camera 8: offline", type: classification, camera: cam8, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam9_person, name: "Camera 9: person in restricted area", type: restricted_zone, camera: cam9, zone: cam9_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam9_animal, name: "Camera 9: animal in restricted area", type: restricted_zone, camera: cam9, zone: cam9_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam9_offline, name: "Camera 9: offline", type: classification, camera: cam9, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam10_person, name: "Camera 10: person in restricted area", type: restricted_zone, camera: cam10, zone: cam10_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam10_animal, name: "Camera 10: animal in restricted area", type: restricted_zone, camera: cam10, zone: cam10_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam10_offline, name: "Camera 10: offline", type: classification, camera: cam10, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam11_person, name: "Camera 11: person in restricted area", type: restricted_zone, camera: cam11, zone: cam11_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam11_animal, name: "Camera 11: animal in restricted area", type: restricted_zone, camera: cam11, zone: cam11_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam11_offline, name: "Camera 11: offline", type: classification, camera: cam11, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam12_person, name: "Camera 12: person in restricted area", type: restricted_zone, camera: cam12, zone: cam12_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam12_animal, name: "Camera 12: animal in restricted area", type: restricted_zone, camera: cam12, zone: cam12_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam12_offline, name: "Camera 12: offline", type: classification, camera: cam12, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam13_person, name: "Camera 13: person in restricted area", type: restricted_zone, camera: cam13, zone: cam13_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam13_animal, name: "Camera 13: animal in restricted area", type: restricted_zone, camera: cam13, zone: cam13_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam13_offline, name: "Camera 13: offline", type: classification, camera: cam13, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam14_person, name: "Camera 14: person in restricted area", type: restricted_zone, camera: cam14, zone: cam14_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam14_animal, name: "Camera 14: animal in restricted area", type: restricted_zone, camera: cam14, zone: cam14_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam14_offline, name: "Camera 14: offline", type: classification, camera: cam14, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam15_person, name: "Camera 15: person in restricted area", type: restricted_zone, camera: cam15, zone: cam15_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam15_animal, name: "Camera 15: animal in restricted area", type: restricted_zone, camera: cam15, zone: cam15_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam15_offline, name: "Camera 15: offline", type: classification, camera: cam15, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }
+  - { id: cam16_person, name: "Camera 16: person in restricted area", type: restricted_zone, camera: cam16, zone: cam16_restricted, object: person, trigger_after: 0.5, clear_after: 3, severity: critical }
+  - { id: cam16_animal, name: "Camera 16: animal in restricted area", type: restricted_zone, camera: cam16, zone: cam16_restricted, object: animal, trigger_after: 1, clear_after: 3, severity: warning }
+  - { id: cam16_offline, name: "Camera 16: offline", type: classification, camera: cam16, model: stream, bad_states: [offline], good_states: [online], trigger_after: 10, clear_after: 2, severity: critical }

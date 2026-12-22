@@ -6,19 +6,25 @@ import base64
 import json
 import os
 import queue
+import io
 import re
+import secrets
 import shutil
 import socket
+import sqlite3
+import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|timeout;8000000")
 import cv2
 import numpy as np
 import paho.mqtt.client as mqtt
+import segno
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from waitress import serve
 
@@ -26,10 +32,15 @@ from brain import Clip, Memory, MiniCPM
 from detector import ANIMALS, Detector, Look, Motion, Tracker
 from people import Faces, People, decide
 from recorder import Clips, Recorder
+from doors import KINDS as LOCKS, Doors
+from phone import Phone
+from net import BRANDS, HomeAssistant, Pictures, Trouble, connect, describe as rtsp_check, find_cameras
+from problems import PROBLEMS, SECTIONS
+import health
 import vault
 
 HERE = Path(__file__).parent
-SLOTS = 8  # cameras; must match engine.yml
+SLOTS = 16  # cameras; must match engine.yml
 ap = argparse.ArgumentParser()
 ap.add_argument("--home", type=Path, default=Path.home() / "arivien-webcam")
 ap.add_argument("--model", type=Path)
@@ -37,6 +48,7 @@ ap.add_argument("--port", type=int, default=8090)
 ap.add_argument("--engine", default="http://127.0.0.1:8080")
 ap.add_argument("--cpu", action="store_true")
 args = ap.parse_args()
+sys.stdout = sys.stderr = health.Log(args.home / "logs", sys.stdout)
 CONFIG = args.home / "cameras.json"
 SETTINGS = args.home / "settings.json"
 SNAPS = args.home / "snapshots"
@@ -76,9 +88,25 @@ try:
 except (OSError, ValueError):
     settings = {}
 # site: home and work recognise people; public keeps no faces at all.
-settings = dict(dict(site=None, limit_gb=3, visitors=True, sightings=True, report=False, phone_minutes=5), **settings)
+settings = dict(dict(site=None, place="", limit_gb=3, visitors=True, sightings=True, report=False, phone_minutes=5), **settings)
 clips = Clips(args.home, settings["limit_gb"])
 people = People(args.home)
+phone = Phone(args.home)
+
+
+def at_door(door, name, others):
+    """Someone who may use this door stands in front of it."""
+    text = "Unlock only if you expect them." + (f" {others} more {'person is' if others == 1 else 'people are'} with them." if others else "")
+    phone.say("doors", f'{name} is at {door["name"]}', text, best_picture(door["slot"]), True,
+              unlock=lambda: doors.open(door["id"], "phone", name))
+
+
+def best_picture(slot):
+    c = cameras.get(slot)
+    return drawn(c.raw, c.objects) if c and c.raw is not None and c.live() else None
+
+
+doors = Doors(args.home, at_door)
 to_name, to_describe, to_know = queue.Queue(12), queue.Queue(50), queue.Queue(12)
 
 
@@ -115,10 +143,15 @@ def know_loop():
         cam, track, crop = to_know.get()
         try:
             look = faces.look(crop, upper=True) if knows() and cam.people else None
-            if look and decide(track, look, people, cam.slot, settings["visitors"]) == "visitor":
-                people.event("unknown", track["pid"], cam.slot)
-            elif track.get("pid") and people.seen(track["pid"], cam.slot):
-                people.event("arrived" if people.all[track["pid"]]["known"] else "unknown", track["pid"], cam.slot)
+            new = look and decide(track, look, people, cam.slot, settings["visitors"]) == "visitor"
+            who = people.all.get(track.get("pid"))
+            if who and (new or people.seen(who["id"], cam.slot)):
+                people.event("arrived" if who["known"] else "unknown", who["id"], cam.slot)
+                name = who["name"] if phone.c["names"] else "Someone you know" if who["known"] else "Someone unknown"
+                phone.say("people", f"{name} arrived" if who["known"] else f"Someone unknown{': ' + name if phone.c['names'] else ''}",
+                          f'{cam.name}, {time.strftime("%H:%M")}', best_picture(cam.slot))
+            if who and look:  # only while the face is really in view
+                doors.at_camera(cam.slot, who["id"], who["name"], sum(o["label"] == "person" for o in cam.objects) - 1)
             if time.time() - flushed > 20:
                 flushed = time.time()
                 people.flush()
@@ -165,7 +198,7 @@ def describe_loop():
 
 # ---------------------------------------------------------------- cameras
 def mask_url(src):
-    return re.sub(r"//[^/@]*@", "//•••@", str(src))
+    return re.sub(r"(_password=)[^_]*", r"\1•••", re.sub(r"//[^/@]*@", "//•••@", str(src)))
 
 
 def cover(shapes, box, shape):
@@ -178,6 +211,25 @@ def cover(shapes, box, shape):
     x0, y0, x1, y1 = (int(v * k) for v in box)
     part = m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)]
     return float(part.mean()) if part.size else 0.0
+
+
+def standing(zone, box, shape):
+    """Is this box in the area? Any of three is enough: part of the body is
+    inside, the feet are inside, or the person fills most of a narrow area."""
+    if cover([zone], box, shape) >= 0.15:
+        return True
+    h, w = shape[:2]
+    x0, y0, x1, y1 = box
+    poly = (np.array(zone) * [w, h]).astype(np.float32)
+    if cv2.pointPolygonTest(poly, (float((x0 + x1) / 2), float(y1) - 0.02 * h), False) >= 0:
+        return True
+    area = cv2.contourArea(poly)
+    if area <= 0:
+        return False
+    m = np.zeros((180, 320), np.uint8)
+    cv2.fillPoly(m, [(np.array(zone) * [320, 180]).astype(np.int32)], 1)
+    part = m[int(y0 / h * 180):int(y1 / h * 180) + 1, int(x0 / w * 320):int(x1 / w * 320) + 1]
+    return bool(part.sum() >= 0.4 * max(1, m.sum()))
 
 
 def within(hours, now=None):
@@ -195,9 +247,10 @@ class Camera:
         self.zone, self.armed, self.animals = zone or FULL, armed, animals
         self.frame, self.frame_no, self.done_no = None, 0, 0
         self.shot, self.raw, self.objects, self.inside = None, None, [], 0
-        self.online, self.error, self.fps = False, "Connecting…", 0.0
+        self.online, self.error, self.fps, self.code = False, "Connecting…", 0.0, None
+        self.fresh = (None, None)
         self.masks, self.record, self.dwell, self.hours = masks or [], record, dwell, hours
-        self.people = people
+        self.people, self.born = people, time.time()
         self.alarm, self.since, self.fails = False, None, 0  # alarm: something is where it must not be
         self.motion, self.look, self.checked, self.begun = Motion(), Look(), 0, 0
         self.every, self.before = 0.2, time.time()  # seconds between checks
@@ -222,21 +275,47 @@ class Camera:
             cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            if not cap.isOpened():
+                raise Trouble("C5", "Webcam unavailable. Is another app using it?")
             return cap
-        return cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+        if self.source == "unreadable":
+            raise Trouble("S13", "This camera's saved address cannot be read here. Remove it and add it again.")
+        if self.source.startswith("ha:"):
+            h = json.loads(self.source[3:])
+            return HomeAssistant(h["url"], h["token"]).camera(h["entity"])
+        if self.source.startswith("http"):
+            try:
+                return Pictures(self.source)
+            except Trouble as e:
+                if e.code != "C3":
+                    raise  # otherwise it may be a video, which FFmpeg can read
+        elif self.source.startswith("rtsp://"):
+            rtsp_check(self.source)
+        cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            raise Trouble("C3", "The camera answered, but its video could not be opened.")
+        return cap
 
     def read(self):
         """Keep only the newest picture, and reconnect for ever if it drops."""
         wait = 1
         while not self.stop.is_set():
-            cap = self.open()
+            try:
+                cap = self.open()
+            except Exception as e:
+                self.online, self.code = False, getattr(e, "code", "C1")
+                self.error = str(e) if isinstance(e, Trouble) else "The camera could not be opened."
+                # Many cameras lock after a few wrong passwords, so ask rarely.
+                self.stop.wait(600 if self.code in ("C2", "L2", "S13") else wait)
+                wait = min(wait * 2, 20)
+                continue
             bad = 0
             while cap.isOpened() and not self.stop.is_set():
                 ok, img = cap.read()
                 if ok:
                     bad, wait = 0, 1
                     self.frame, self.frame_no, self.last = img, self.frame_no + 1, time.time()
-                    self.online, self.error = True, ""
+                    self.online, self.error, self.code = True, "", None
                 else:
                     bad += 1
                     if bad > 20:
@@ -244,8 +323,8 @@ class Camera:
                     time.sleep(0.05)
             cap.release()
             self.online = False
-            self.error = ("Webcam unavailable. Is another app using it?" if isinstance(self.source, int)
-                          else "No video. Check the address, user name and password.")
+            self.code = "C5" if isinstance(self.source, int) else "C7"
+            self.error = "The picture stopped. Reconnecting…"
             self.stop.wait(wait)
             wait = min(wait * 2, 20)
 
@@ -255,7 +334,7 @@ class Camera:
         moved = self.motion(img)
         if not moved and t - self.checked < 1 and self.tracker.settled():
             return self.tracker.still(t)
-        found, skipped = self.look(detect, img, moved, self.tracker.tracks)
+        found, skipped = self.look(detect, img, moved, self.tracker.tracks, now=t)
         self.checked = t
         if self.masks:
             found = [f for f in found if cover(self.masks, f[2], img.shape) < 0.6]
@@ -282,7 +361,7 @@ class Camera:
             who = people.all.get(o.get("pid")) if person and know else None
             # 15% inside is enough, so leaning or stepping partly in counts,
             # but brushing the edge does not.
-            hit = cover([self.zone], o["box"], img.shape) >= 0.15
+            hit = standing(self.zone, o["box"], img.shape)
             if hit:
                 o["left"] = t
                 o.setdefault("entered", t)
@@ -296,6 +375,10 @@ class Camera:
             fine = who and people.allowed(who["id"], self.slot)
             counts = hit and long and not checking and not fine
             bad = guard and counts and (person or (animal and self.animals))
+            why = None
+            if person and self.armed:
+                why = ("outside" if not hit else "hours" if not guard else "allowed" if fine else "checking" if checking
+                       else "alert" if long else f"wait {max(1, round(self.dwell - (t - o['entered'])))}")
             folk += person and counts
             animals += animal and counts
             if person and any(o["box"][0] <= (p[0] + p[2]) / 2 <= o["box"][2] and o["box"][1] <= (p[1] + p[3]) / 2 <= o["box"][3]
@@ -312,7 +395,7 @@ class Camera:
                     o["told"] = False
             x0, y0, x1, y1 = o["box"]
             objs.append(dict(label=o["label"], name=who["name"] if who else o.get("name"), score=round(o["score"], 2),
-                             inside=bool(hit), bad=bool(bad), pid=who and who["id"], id=o["id"],
+                             inside=bool(hit), bad=bool(bad), pid=who and who["id"], id=o["id"], why=why,
                              who=None if not person or not know else "known" if who and who["known"] else
                              "visitor" if who else "checking" if checking else "unknown",
                              box=[round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]))
@@ -330,7 +413,8 @@ class Camera:
 
     def public(self):
         return dict(slot=self.slot, name=self.name, kind="webcam" if isinstance(self.source, int) else "cctv",
-                    source="Webcam" if isinstance(self.source, int) else mask_url(self.source),
+                    source="Webcam" if isinstance(self.source, int) else "Home Assistant" if self.source.startswith("ha:") else mask_url(self.source),
+                    code=self.code if not self.live() else "D2" if self.fails >= 20 else None,
                     zone=self.zone, armed=self.armed, animals=self.animals, online=self.live(),
                     guarding=self.guarding(), masks=self.masks, record=self.record, dwell=self.dwell,
                     hours=self.hours, people=self.people, recording=bool(self.recorder.open),
@@ -340,6 +424,16 @@ class Camera:
 
     def live(self):
         return self.online and time.time() - self.last < 6
+
+    def newest(self, width):
+        """The newest picture as JPEG, encoded once however many pages watch."""
+        no, img = self.frame_no, self.frame
+        if self.fresh[0] != (no, width):
+            h, w = img.shape[:2]
+            if w > width:
+                img = cv2.resize(img, (width, int(h * width / w)), interpolation=cv2.INTER_AREA)
+            self.fresh = (no, width), cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        return self.fresh[1]
 
 
 cameras = {}
@@ -399,9 +493,41 @@ def watch_loop():
 engine = dict(up=False)
 
 
+class Alerts:
+    """Every alert, kept on disk. The engine itself forgets them when it restarts."""
+
+    def __init__(self, home):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(home / "alerts.db", check_same_thread=False)
+        self.db.executescript("""PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY, id INT, rule_id TEXT, rule_name TEXT, severity TEXT,
+                started_at REAL, ended_at REAL, acked_at REAL);
+            CREATE INDEX IF NOT EXISTS at ON alerts(started_at);""")
+
+    def follow(self, active, history):
+        rows = {f'{int(a["started_at"])}-{a["id"]}': a for a in history + active}
+        with self.lock:
+            self.db.executemany("""INSERT INTO alerts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                ended_at=excluded.ended_at, acked_at=excluded.acked_at""",
+                                [(k, a["id"], a["rule_id"], a["rule_name"], a["severity"], a["started_at"], a["ended_at"], a["acked_at"]) for k, a in rows.items()])
+            # An alert the engine no longer knows ended while it was restarting.
+            known = [f'{int(a["started_at"])}-{a["id"]}' for a in active]
+            self.db.execute(f"UPDATE alerts SET ended_at=? WHERE ended_at IS NULL AND key NOT IN ({','.join('?' * len(known))})", (time.time(), *known))
+            self.db.execute("DELETE FROM alerts WHERE started_at<?", (time.time() - 90 * 86400,))
+            self.db.commit()
+
+    def latest(self, top=40, since=0):
+        with self.lock:
+            return [dict(zip(("id", "rule_id", "rule_name", "severity", "started_at", "ended_at", "acked_at"), r)) for r in
+                    self.db.execute("SELECT id,rule_id,rule_name,severity,started_at,ended_at,acked_at FROM alerts WHERE started_at>=? ORDER BY started_at DESC LIMIT ?", (since, top))]
+
+
+alerts = Alerts(args.home)
+
+
 def engine_loop():
     """Follow the engine's alerts and keep one picture per new alert."""
-    seen = None
+    seen, mark = None, None
     while True:
         try:
             with urllib.request.urlopen(args.engine + "/api/status", timeout=3) as r:
@@ -420,7 +546,15 @@ def engine_loop():
                         memory.note(snap.stem + "#who", json.dumps(names))
                     if describer and cam.raw is not None and not to_describe.full():
                         to_describe.put_nowait((snap.stem, cam.raw.copy()))
-            seen = ids
+                if (seen is None or a["id"] not in seen) and time.time() - a["started_at"] < 60 and slot and not a["rule_id"].endswith("_offline"):
+                    d = describe(a)
+                    what = d["what"] if phone.c["names"] else "Someone in a restricted area"
+                    phone.say("alerts", what, f'{d["camera"]}, {time.strftime("%H:%M:%S", time.localtime(a["started_at"]))}',
+                              snap.read_bytes() if snap.exists() else None, True, same=a["rule_id"])
+            seen, now = ids, [(a["started_at"], a["ended_at"], a["acked_at"]) for a in s["active"] + s["history"]]
+            if now != mark:  # write only when something changed
+                alerts.follow(s["active"], s["history"])
+                mark = now
             for old in sorted(SNAPS.glob("*.jpg"))[:-300]:
                 old.unlink()
             s["up"] = True
@@ -447,7 +581,7 @@ def describe(a):
     m = re.match(r"cam(\d+)_(\w+)", a["rule_id"])
     cam = cameras.get(int(m[1])) if m else None
     what = dict(person="Person in restricted area", animal="Animal in restricted area",
-                offline="Camera offline",
+                offline="Camera not watched",
                 frigate_offline="Detection stopped, no cameras watched").get(m[2] if m else a["rule_id"], a["rule_name"])
     snap = f'{int(a["started_at"])}-{a["id"]}.jpg'
     names = memory.note(snap[:-4] + "#who") if m and m[2] == "person" else None
@@ -463,10 +597,7 @@ def describe(a):
 # ---------------------------------------------------------------- web
 web = Flask(__name__, static_folder=None)
 web.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
-PATHS = {("hikvision", False): "/Streaming/Channels/102", ("hikvision", True): "/Streaming/Channels/101",
-         ("dahua", False): "/cam/realmonitor?channel=1&subtype=1",
-         ("dahua", True): "/cam/realmonitor?channel=1&subtype=0",
-         ("tapo", False): "/stream2", ("tapo", True): "/stream1"}
+offers, found = {}, dict(running=False, rows=[], at=0)
 
 
 @web.before_request
@@ -475,6 +606,11 @@ def guard():
         abort(403)
     if request.method != "GET" and request.headers.get("X-Arivien-Action") != "1":
         abort(403)
+
+
+@web.errorhandler(Trouble)
+def trouble(e):
+    return jsonify(error=str(e), code=e.code), 400
 
 
 @web.errorhandler(ValueError)
@@ -490,6 +626,11 @@ def index():
     return send_from_directory(HERE, "index.html", max_age=0)
 
 
+@web.get("/logo.svg")
+def logo():
+    return send_from_directory(HERE, "logo.svg", max_age=86400)
+
+
 @web.get("/ui.<ext>")
 def ui(ext):
     if ext not in ("css", "js"):
@@ -501,10 +642,14 @@ def ui(ext):
 def state():
     e = engine
     with lock:
-        return jsonify(cameras=[c.public() for c in cameras.values()], device=detector.device,
+        day = time.mktime((*time.localtime()[:3], 0, 0, 0, 0, 0, -1))
+        level = [c["level"] for c in checks["list"]]
+        return jsonify(cameras=[c.public() for c in cameras.values()], device=detector.device, place=settings["place"],
+                       asks=doors.waiting(), phone=dict(on=phone.on(), ok=not phone.error), today=len(alerts.latest(999, day)),
+                       health=dict(bad=level.count("bad"), warn=level.count("warn")), now=time.time(),
                        engine=e["up"], detecting=watch["ok"], site=settings["site"], knows=knows(),
                        events=people.events(30) if knows() else [], active=[describe(a) for a in e.get("active", [])],
-                       history=[describe(a) for a in e.get("history", [])][:40])
+                       history=[describe(a) for a in alerts.latest()])
 
 
 @web.get("/api/cameras/<int:slot>/frame.jpg")
@@ -515,6 +660,8 @@ def frame(slot):
     if not c or not c.shot or not c.live():
         abort(404)
     jpeg, objs = c.shot
+    if request.args.get("w"):  # the newest picture with the latest boxes, for smooth video
+        jpeg, objs = c.newest(min(1920, max(320, int(request.args["w"])))), c.objects
     return Response(jpeg, mimetype="image/jpeg", headers={
         "Cache-Control": "no-store", "X-Objects": base64.b64encode(json.dumps(objs).encode()).decode()})
 
@@ -528,7 +675,11 @@ def snapshot(name):
 def add():
     d = request.get_json()
     name = str(d.get("name", "")).strip()[:40]
-    if d.get("kind") == "webcam":
+    if d.get("offer"):  # found a moment ago by /api/find; the login never went to the page
+        source = offers.get(str(d["offer"]))
+        if not source:
+            return jsonify(error="That took too long. Search again."), 400
+    elif d.get("kind") == "webcam":
         source = int(d.get("index", 0))
         if not 0 <= source <= 9:
             raise ValueError("webcam number")
@@ -537,12 +688,7 @@ def add():
         if urlsplit(source).scheme not in ("rtsp", "rtsps", "http", "https"):
             return jsonify(error="The address must start with rtsp:// or http://"), 400
     else:
-        host = str(d.get("host", "")).strip()
-        if not re.fullmatch(r"[\w.\-]+(:\d{1,5})?", host):
-            return jsonify(error="Enter the camera's IP address, for example 192.168.1.64"), 400
-        user = quote(str(d.get("user", "")), safe="")
-        login = f'{user}:{quote(str(d.get("password", "")), safe="")}@' if user else ""
-        source = f'rtsp://{login}{host if ":" in host else host + ":554"}{PATHS.get((d.get("brand"), bool(d.get("sharp"))), "/")}'
+        raise ValueError("camera")
     with lock:
         if any(c.source == source for c in cameras.values()):
             return jsonify(error="That camera is already added."), 400
@@ -552,6 +698,59 @@ def add():
         cameras[slot] = Camera(slot, name or f"Camera {slot}", source)
         save()
     return jsonify(slot=slot)
+
+
+# ---- finding cameras
+@web.post("/api/find")
+def find_start():
+    def go():
+        try:
+            mine = {urlsplit(c.source).hostname for c in cameras.values() if isinstance(c.source, str) and "://" in c.source}
+            found.update(rows=[dict(r, added=r["host"] in mine) for r in find_cameras()])
+        except Exception as e:
+            print(f"[vision] looking for cameras: {e!r}", flush=True)
+        finally:
+            found.update(running=False, at=time.time())
+    if not found["running"]:
+        found.update(running=True, rows=[])
+        threading.Thread(target=go, daemon=True).start()
+    return jsonify(ok=True)
+
+
+@web.get("/api/find")
+def find_result():
+    return jsonify(**found, brands=[[k, v[0]] for k, v in BRANDS.items()])
+
+
+def offer(url):
+    if len(offers) > 200:
+        offers.clear()
+    key = secrets.token_hex(8)
+    offers[key] = url
+    return key
+
+
+@web.post("/api/find/connect")
+def find_connect():
+    d = request.get_json()
+    host, _, port = str(d.get("host") or "").strip().partition(":")
+    streams = connect(host, str(d.get("user") or "").strip(), str(d.get("password") or ""), str(d.get("brand") or ""),
+                      min(64, max(1, int(d.get("channel") or 1))), bool(d.get("sharp")), int(port) if port else d.get("port"))
+    return jsonify(streams=[dict(name=o["name"], size=o["size"], offer=offer(o["url"])) for o in streams])
+
+
+@web.post("/api/find/ha")
+def find_ha():
+    d = request.get_json()
+    url, token = str(d.get("url") or "").strip(), str(d.get("token") or "").strip()
+    if not re.match(r"https?://[^\s/@]+", url):
+        return jsonify(error="The address must start with http://, for example http://homeassistant.local:8123"), 400
+    kinds = ("camera",) if d.get("what") == "camera" else ("lock", "switch", "cover", "button", "input_button", "script")
+    rows = HomeAssistant(url, token).list(kinds)
+    if d.get("what") == "camera":
+        rows = [dict(name=x["name"], size=None, offer=offer("ha:" + json.dumps(dict(url=url, token=token, entity=x["id"])))) for x in rows]
+        return jsonify(streams=rows)
+    return jsonify(locks=sorted(rows, key=lambda x: (not x["id"].startswith("lock."), x["name"])))
 
 
 def shape(points):
@@ -720,7 +919,7 @@ def forget():
 
 @web.get("/api/settings")
 def get_settings():
-    return jsonify(**settings, faces=faces is not None)
+    return jsonify(**settings, faces=faces is not None, autostart=health.starts_itself(), phone=phone.public())
 
 
 @web.post("/api/settings")
@@ -733,12 +932,221 @@ def set_settings():
         raise ValueError("phone_minutes")
     if d.get("report") and not settings["report"] and not d.get("told"):
         return jsonify(error="Confirm that your staff have been told about this first."), 400
+    if "place" in d:
+        settings["place"] = str(d["place"]).strip()[:60]
+    if "autostart" in d:
+        health.starts_itself(bool(d["autostart"]), HERE.parent / "start.bat")
     settings.update({k: d[k] for k in ("site",) if k in d}, phone_minutes=minutes,
                     **{k: bool(d[k]) for k in ("visitors", "sightings", "report") if k in d})
     save_settings()
     if settings["site"] == "public":  # no face data of passers-by is kept
         people.drop_visitors()
     return jsonify(ok=True)
+
+
+# ---- phone
+@web.get("/api/phone")
+def phone_state():
+    return jsonify(phone.public())
+
+
+@web.post("/api/phone")
+def phone_change():
+    d = request.get_json()
+    if d.get("connect") == "ntfy":
+        phone.use_ntfy(d.get("server"))
+    elif d.get("connect") == "telegram":
+        try:
+            phone.use_telegram(str(d.get("token") or ""))
+        except urllib.error.HTTPError:
+            raise Trouble("N3", "Telegram does not know this token. Copy it again from @BotFather.")
+        except OSError:
+            raise Trouble("N1", "Telegram cannot be reached. Check the internet connection.")
+    elif d.get("connect") == "off":
+        phone.off()
+    phone.change(d)
+    return jsonify(phone.public())
+
+
+@web.post("/api/phone/test")
+def phone_test():
+    if not phone.on():
+        return jsonify(error="Connect a phone first.", code="N8"), 400
+    phone.error = ""
+    slot = next((c.slot for c in cameras.values() if c.live()), None)
+    phone.say("alerts", "Test from Arivien Vision", "Your phone is connected. Real alerts look like this.",
+              best_picture(slot) if slot else None, urgent=True, test=True)
+    before = time.time()
+    while time.time() - before < 12:
+        if phone.last_ok >= before:
+            return jsonify(ok=True)
+        if phone.error:
+            raise Trouble(phone.code, phone.error)
+        time.sleep(0.1)
+    raise Trouble("N1", "No answer from the message service yet. It will be sent when the internet is back.")
+
+
+@web.get("/phone.svg")
+def phone_code():
+    """The code to scan. Android opens the app, other phones the web page."""
+    c = phone.c
+    if c["way"] != "ntfy":
+        abort(404)
+    host = c["server"].split("://")[1]
+    text = f'ntfy://{host}/{c["topic"]}?display=Arivien' + ("" if c["server"].startswith("https") else "&secure=false")
+    if request.args.get("web"):
+        text = f'{c["server"]}/{c["topic"]}'
+    out = io.BytesIO()
+    segno.make(text, error="m").save(out, kind="svg", scale=5, border=3, dark="#0a1416", light="#ffffff", xmldecl=False)
+    return Response(out.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+# ---- doors
+@web.get("/api/doors")
+def door_list():
+    return jsonify(doors=doors.public(), log=doors.log(), kinds=LOCKS)
+
+
+@web.post("/api/doors")
+def door_add():
+    return jsonify(id=doors.save(request.get_json()))
+
+
+@web.post("/api/doors/<int:i>")
+def door_change(i):
+    return jsonify(id=doors.save(request.get_json(), i))
+
+
+@web.delete("/api/doors/<int:i>")
+def door_drop(i):
+    doors.remove(i)
+    return jsonify(ok=True)
+
+
+@web.post("/api/doors/<int:i>/open")
+def door_open(i):
+    doors.open(i, "screen")
+    return jsonify(ok=True)
+
+
+@web.post("/api/doors/<int:i>/dismiss")
+def door_dismiss(i):
+    doors.asks.pop(i, None)
+    return jsonify(ok=True)
+
+
+# ---- health
+checks = dict(list=[], at=0)
+
+
+def examine():
+    """Every check for the Health screen, worst first."""
+    out, add = [], lambda *a: out.append(health.item(*a))
+    add("System", "Alert engine", *(("ok", "Running") if engine.get("up") else ("bad", "Not running. Restricted areas raise no alerts.", "S5")))
+    live = [c for c in cameras.values() if c.live()]
+    if not watch["ok"]:
+        add("System", "Detection", "bad", "Stopped. Nothing is being watched.", "D1")
+    else:
+        slow = [c for c in live if 0 < c.fps < 3 and time.time() - c.born > 60]
+        add("System", "Detection", *(("warn", f"Slow on {', '.join(c.name for c in slow)}: under 3 checks a second.", "D3") if slow else
+                                     ("ok", f"Running on the {'graphics card' if detector.device == 'GPU' else 'processor'}")
+                                     if detector.device == "GPU" else ("warn", "Running without a graphics card, so it is slow.", "D3")))
+    for c in list(cameras.values()):
+        p = c.public()
+        if not c.live():
+            if time.time() - c.born > 15:
+                add("Cameras", c.name, "bad", c.error or "No picture.", c.code or "C1")
+        elif c.fails >= 20:
+            add("Cameras", c.name, "bad", "Detection is failing on this camera.", "D2")
+        elif c.recorder.error:
+            add("Cameras", c.name, "warn", c.recorder.error, "R1")
+        else:
+            add("Cameras", c.name, "ok", f'{p["size"][0]} × {p["size"][1]}, {p["fps"]} checks a second')
+    if not cameras:
+        add("Cameras", "Cameras", "note", "No camera added yet.", "C9")
+    free = shutil.disk_usage(args.home).free / 1e9
+    add("System", "Disk", *(("bad", f"Only {free:.1f} GB free. New videos are not saved.", "R1") if free < 1.3 else
+                            ("warn", f"Only {free:.1f} GB free.", "R1") if free < 5 else ("ok", f"{free:.0f} GB free")))
+    battery, percent = health.power()
+    if battery:
+        add("System", "Power", "bad", f"Running on battery{f', {percent}% left' if percent is not None else ''}. Is there a power cut?", "S9")
+    else:
+        minutes = checks.setdefault("sleep", health.sleeps_after())
+        add("System", "Power", *(("warn", f"This computer goes to sleep after {minutes} minutes.", "S8") if minutes else ("ok", "Plugged in, never sleeps")))
+    used, total = health.memory()
+    if used > 92:
+        add("System", "Memory", "warn", f"{used}% of {total:.0f} GB used. Close other programs.", "S14")
+    if phone.skew is not None:
+        add("System", "Clock", *(("warn", f"The clock is wrong by {abs(phone.skew) / 60:.0f} minutes.", "S11") if abs(phone.skew) > 120 else ("ok", "Correct")))
+    if settings["site"] in ("home", "work"):
+        add("Helpers", "Recognising people", *(("ok", "Ready") if faces else ("warn", "The face models are missing.", "P3")))
+    if describer:
+        add("Helpers", "Picture descriptions", *(("ok", "Ready") if describer.ready() else ("note", "Not running, or still starting.", "R6")))
+    if not phone.on():
+        add("Phone", "Phone", "warn", "No phone is connected.", "N8")
+    else:
+        add("Phone", "Phone", *(("bad", phone.error, phone.code) if phone.error else
+                                ("ok", "Connected" + (time.strftime(", last message %d %b %H:%M", time.localtime(phone.last_ok)) if phone.last_ok else ""))))
+    for d in doors.public():
+        s = d["state"]
+        if s["ok"] is not None:
+            add("Doors", d["name"], *(("ok", s["text"]) if s["ok"] else ("bad", s["text"], s.get("code"))))
+    return out
+
+
+def health_loop():
+    watcher = health.Watch(lambda title, text, bad: phone.say("problems", title, text, urgent=bad))
+    beat = daily = 0
+    if os.environ.get("ARIVIEN_AGAIN"):
+        print("[vision] started again after a fault", flush=True)
+        phone.say("problems", "Arivien restarted after a fault", "It is running again. If this happens often, see handbook S7.")
+    while True:
+        try:
+            if time.time() - beat > 60:
+                beat = time.time()
+                doors.check()
+                checks["sleep"] = health.sleeps_after()
+            checks.update(list=examine(), at=time.time())
+            # The phone cannot report its own fault; the screen does.
+            watcher([c for c in checks["list"] if c["area"] != "Phone"])
+            if phone.c["daily"] == time.strftime("%H:%M") and time.time() - daily > 120:
+                daily = time.time()
+                bad = [c["name"] for c in checks["list"] if c["level"] == "bad"]
+                phone.say("problems", "Daily check: " + ("needs attention" if bad else "everything works"),
+                          f'{sum(c.live() for c in cameras.values())} of {len(cameras)} cameras live, {len(alerts.latest(999, time.time() - 86400))} alerts in 24 hours.'
+                          + (f" Look at: {', '.join(bad)}." if bad else ""))
+        except Exception as e:
+            print(f"[vision] health check: {e!r}", flush=True)
+        time.sleep(3)
+
+
+@web.get("/api/health")
+def health_list():
+    rank = dict(bad=0, warn=1, note=2, ok=3)
+    return jsonify(checks=sorted(checks["list"], key=lambda c: rank[c["level"]]), at=checks["at"])
+
+
+@web.get("/api/problems")
+def problem_list():
+    return jsonify(sections=[[k, *v] for k, v in SECTIONS.items()], problems=PROBLEMS)
+
+
+@web.get("/support.zip")
+def support_file():
+    facts = [dict(kind=c.public()["kind"], size=c.public()["size"], fps=c.public()["fps"], online=c.live(), code=c.code, record=c.record) for c in cameras.values()]
+    keep = {k: v for k, v in settings.items() if k != "place"}
+    return Response(health.support(args.home, checks["list"], keep, facts), mimetype="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="arivien-support-{time.strftime("%Y-%m-%d")}.zip"'})
+
+
+@web.get("/handbook.pdf")
+def handbook():
+    return send_from_directory(HERE.parent, "Arivien-Handbook.pdf", max_age=0)
+
+
+@web.get("/fonts/<name>")
+def font(name):
+    return send_from_directory(HERE / "fonts", name, max_age=86400)
 
 
 # ---- people
@@ -842,6 +1250,7 @@ def people_photos(pid):
 @web.delete("/api/people/<int:pid>")
 def people_drop(pid):
     people.drop(pid)
+    doors.forget_person(pid)
     return jsonify(ok=True)
 
 
@@ -929,7 +1338,7 @@ def load_cameras():
             d["source"] = vault.unlock(d["source"])
         except OSError:  # copied from another PC or Windows user
             print(f"[vision] {d['name']}: saved address cannot be read here. Remove and add it again.", flush=True)
-            d["source"], readable = "rtsp://unreadable", False
+            d["source"], readable = "unreadable", False
         cameras[d["slot"]] = Camera(**d)
     if readable:
         save()  # also encrypts passwords saved by older versions
@@ -938,7 +1347,8 @@ def load_cameras():
 if __name__ == "__main__":
     with socket.socket() as probe:
         if probe.connect_ex(("127.0.0.1", args.port)) == 0:
-            raise SystemExit(f"Arivien is already running: http://localhost:{args.port}")
+            print(f"Arivien is already running: http://localhost:{args.port}", flush=True)
+            raise SystemExit(3)  # start.bat does not try again
     detector = Detector(args.model or args.home / "models" / "rfdetr_m.onnx", args.cpu)
     print(f"[vision] detector ready on {detector.device}", flush=True)
     clip = Clip(args.home / "models" / "clip", not args.cpu)
@@ -956,5 +1366,6 @@ if __name__ == "__main__":
     threading.Thread(target=detect_loop, args=(detector,), daemon=True).start()
     threading.Thread(target=engine_loop, daemon=True).start()
     threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=health_loop, daemon=True).start()
     print(f"[vision] live screen: http://localhost:{args.port}", flush=True)
     serve(web, host="127.0.0.1", port=args.port, threads=16, _quiet=True)

@@ -24,15 +24,28 @@ printf 'listener 1883 127.0.0.1\nallow_anonymous true\npersistence false\n' > "$
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 trap 'exit 0' INT TERM HUP
 
-LD_LIBRARY_PATH="$(find "$RUN/broker" -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)" \
-  "$RUN/broker/usr/sbin/mosquitto" -c "$RUN/mosquitto.conf" &
-sleep 1
-"$CARGO_TARGET_DIR/release/arivien-engine" --config "$RUN/arivien.local.yml" --host 127.0.0.1 --port 8080 &
-sleep 1
-if [ "$MODE" != vision ]; then
-  "$CARGO_TARGET_DIR/release/arivien-simulate" --host 127.0.0.1 --loop &
+broker() {
+  LD_LIBRARY_PATH="$(find "$RUN/broker" -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)" \
+    "$RUN/broker/usr/sbin/mosquitto" -c "$RUN/mosquitto.conf" &
+  sleep 1
+}
+engine() { "$CARGO_TARGET_DIR/release/arivien-engine" --config "$RUN/arivien.local.yml" --host 127.0.0.1 --port 8080 & sleep 1; }
+
+if [ "$MODE" = vision ]; then
+  # Alerts must keep working unattended, so start again after any fault.
+  while true; do
+    broker; engine
+    echo "Alert engine is running. Open the cameras at http://localhost:8090"
+    wait -n || true
+    echo "The alert engine stopped. Starting it again in 5 seconds." >&2
+    kill $(jobs -p) 2>/dev/null || true
+    wait || true
+    sleep 5
+  done
 fi
-if [ "$MODE" = vision ]; then echo "Alert engine is running. Open the cameras at http://localhost:8090"; else echo "Dashboard: http://localhost:8080"; fi
+broker; engine
+"$CARGO_TARGET_DIR/release/arivien-simulate" --host 127.0.0.1 --loop &
+echo "Dashboard: http://localhost:8080"
 wait -n
 echo "One of the processes stopped; shutting down." >&2
 exit 1

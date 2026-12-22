@@ -11,8 +11,11 @@ Everything runs on this computer. Screen: http://localhost:8090
 | CLIP ViT-B/16 | Search in plain words, bird types, things you teach it |
 | MiniCPM-V 4.7 1B | Alert descriptions and questions about a picture |
 | Arivien engine | Alert rules, tower light, alert log |
-
 | H.264 recording (PyAV) | Alert videos and optional non-stop recording |
+
+**Something not working?** Open the **Health** screen, or the
+[troubleshooting handbook (PDF)](../Arivien-Handbook.pdf). Both use the same
+problem numbers. `handbook.py` builds the PDF from `problems.py`.
 
 Alerts depend only on RF-DETR and fixed rules, never on MiniCPM-V.
 
@@ -48,6 +51,7 @@ If Windows warns about the .bat files, you can read them first: they only run
 
 - Your pets and objects in **Test photos**: what did it get wrong?
 - Walk in and out of a restricted area: was any alert missed or false?
+- **Phone:** did the test message arrive, and how late?
 - A real CCTV camera with **Add camera**: brand, model, and did it show a picture?
 - Your graphics card, and the "checks/s" number under the picture.
 
@@ -98,6 +102,39 @@ staff before switching this on.
   to use it.
 - If detection stops or fails, an alert is raised and it tries to restart itself.
 
+## Cameras
+
+Up to 16 on one computer; how many run well depends on the graphics card.
+**Add camera** offers:
+
+- **Find cameras:** searches the network for cameras and recorders (ONVIF).
+- **Enter an address:** RTSP, or an address that gives JPEG or MJPEG pictures.
+  Knows the usual addresses of common makes.
+- **Webcam**, or any camera that **Home Assistant** already shows.
+
+Battery and cloud-only cameras (Ring, Blink, Arlo) give no direct picture. They
+only work if Home Assistant can show them, and are too slow for restricted areas.
+
+## Phone notifications
+
+**Settings, Phone, Connect a phone** shows a code to scan with the free
+[ntfy](https://ntfy.sh) app, or connects a Telegram bot. Then press **Send a
+test**. Messages wait up to two hours if the internet is down.
+
+Messages pass through ntfy.sh or Telegram. Pictures are off until you allow them.
+Whoever has the code can read the messages, so treat it like a password. If a
+phone is lost, press **Disconnect**. You can also use your own ntfy server.
+
+## Doors
+
+Works with locks that Home Assistant controls, Shelly relays, Hikvision and Dahua
+door stations, and any lock with an HTTP address.
+
+A face never opens a door. When someone you chose stands at the camera, Arivien
+asks on the screen and on the phone, and a person presses **Unlock**. The phone
+button is off until you allow it, works once, and expires after two minutes.
+Every door must also open by hand and without power.
+
 ## Compared with Frigate
 
 [Frigate](https://github.com/blakeblackshear/frigate) (MIT) is the more mature
@@ -108,7 +145,8 @@ movement (PTZ), and recording the camera's original video without re-encoding.
 
 ## Known limits
 
-- Not yet tested with a real CCTV camera.
+- Not yet tested with a real CCTV camera, smart lock or door station. The
+  connections were only tested against small stand-in programs.
 - MiniCPM-V can be wrong or make things up. Do not use it for safety decisions.
 - Taught names work best for dogs, birds and objects. Different cats look very
   alike to the model. People have their own screen.
@@ -120,7 +158,7 @@ movement (PTZ), and recording the camera's original video without re-encoding.
 
 Alert pictures (latest 300), recordings, and sightings of people, animals and
 vehicles (latest 3,000) are saved in `~/arivien-webcam`. They are not encrypted.
-Face data and camera passwords are, for this Windows user only. Visitors are
+Face data, camera passwords, door settings and phone settings are, for this Windows user only. Visitors are
 deleted after 30 days without a visit, time reports after 90. Deleting a person
 deletes their face data, times and history. The screen only opens on the
 computer it runs on. Check local rules before filming people, and tell them.

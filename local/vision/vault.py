@@ -36,7 +36,7 @@ def open_bytes(data):
 
 
 def lock(source):
-    if os.name != "nt" or not isinstance(source, str) or "@" not in source:
+    if os.name != "nt" or not isinstance(source, str) or not ("@" in source or "password" in source or source.startswith(("ha:", "http"))):
         return source
     return MARK + base64.b64encode(_call("CryptProtectData", source.encode())).decode()
 

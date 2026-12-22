@@ -8,3 +8,4 @@ waitress
 tokenizers==0.22.2
 # video recording (bundles FFmpeg)
 av==19.1.0
+segno==1.6.6
