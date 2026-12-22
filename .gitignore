@@ -25,3 +25,5 @@ config/frigate/.vacuum
 config/frigate/backup_config.yaml
 config/frigate/frigate.db*
 config/frigate/go2rtc_homekit.yml
+docker-compose.override.yml
+config/frigate/config.local.yml
