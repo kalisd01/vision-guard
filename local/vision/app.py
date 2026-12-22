@@ -287,7 +287,7 @@ class Camera:
 
     def open(self):
         if isinstance(self.source, int):
-            cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+            cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_V4L2)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             if not cap.isOpened():

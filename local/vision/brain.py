@@ -196,13 +196,17 @@ class MiniCPM:
            "clothing colours and what they are doing. Only say what is clearly visible.")
 
     def __init__(self, home, port=9931):
-        exe = next((home / "runner").rglob("llama-server.exe"))
+        exe = next((home / "runner").rglob("llama-server.exe"), None) or next((home / "runner").rglob("llama-server"))
         self.url, self.key, self.lock = f"http://127.0.0.1:{port}", secrets.token_hex(16), threading.Lock()
         self.log = open(home / "minicpm.log", "w")
+        env = {**os.environ, "LLAMA_API_KEY": self.key}
+        if exe.suffix != ".exe":
+            libdir = str(exe.parent)
+            env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         self.proc = subprocess.Popen(
             [str(exe), "-m", str(home / "models/minicpm/model.gguf"), "--mmproj", str(home / "models/minicpm/eyes.gguf"),
              "--host", "127.0.0.1", "--port", str(port), "-ngl", "99", "-c", "4096", "-np", "1"],
-            stdout=self.log, stderr=self.log, env={**os.environ, "LLAMA_API_KEY": self.key},
+            stdout=self.log, stderr=self.log, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         end_with_us(self.proc)
         atexit.register(self.proc.terminate)

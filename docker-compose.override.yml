@@ -1,0 +1,6 @@
+services:
+  frigate:
+    devices:
+      - /dev/video0:/dev/video0
+    volumes:
+      - ./config/frigate/config.local.yml:/config/config.yml
