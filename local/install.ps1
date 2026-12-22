@@ -13,9 +13,9 @@ foreach ($try in @('py -3.13', 'py -3.12', 'python')) {
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
     $list = @($arg | Where-Object { $_ }) + @('-c', 'import sys; print(sys.version_info[0]*100+sys.version_info[1])')
     try { $v = & $exe @list } catch { $v = 0 }
-    if ($v -in '311', '312', '313') { $py = @($exe) + @($arg | Where-Object { $_ }); break }
+    if ($v -in '312', '313') { $py = @($exe) + @($arg | Where-Object { $_ }); break }
 }
-if (-not $py) { Stop-Setup 'Python 3.13 is needed. Get it from python.org, then run install.bat again.' }
+if (-not $py) { Stop-Setup 'Python 3.13 (or 3.12) is needed. Get it from python.org, then run install.bat again.' }
 $drive = (New-Item -ItemType Directory -Force $Data).PSDrive
 if ($drive.Free -lt 5GB -and -not (Test-Path "$Data\models\minicpm\model.gguf")) { Stop-Setup 'At least 5 GB of free disk space is needed.' }
 if (-not $SkipEngine) {
@@ -26,6 +26,10 @@ if (-not $SkipEngine) {
 
 Write-Step 'Python packages'
 $venv = "$Data\venv2"
+if (Test-Path "$venv\Scripts\python.exe") {
+    $v = & "$venv\Scripts\python.exe" -c 'import sys; print(sys.version_info[0]*100+sys.version_info[1])'
+    if ($v -notin '312', '313') { Write-Host 'Replacing the packages of an older Python'; Remove-Item -Recurse -Force $venv }
+}
 if (-not (Test-Path "$venv\Scripts\python.exe")) {
     $rest = @($py | Select-Object -Skip 1) + @('-m', 'venv', $venv)
     & $py[0] @rest
