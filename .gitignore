@@ -15,3 +15,13 @@ reports/
 
 # Rust build output
 engine/target/
+
+# Frigate local runtime artifacts & secrets
+config/frigate/.exports
+config/frigate/.jwt_secret
+config/frigate/.runtime_state.json.lock
+config/frigate/.search_stats.json
+config/frigate/.vacuum
+config/frigate/backup_config.yaml
+config/frigate/frigate.db*
+config/frigate/go2rtc_homekit.yml
