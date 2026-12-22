@@ -1,0 +1,11 @@
+onnxruntime-directml==1.24.4
+opencv-python
+numpy
+paho-mqtt>=2
+flask
+waitress
+# 1.0.0 on PyPI is an unfinished rewrite without encode()
+tokenizers==0.22.2
+# video recording (bundles FFmpeg)
+av==19.1.0
+segno==1.6.6
