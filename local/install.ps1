@@ -38,7 +38,7 @@ if (-not (Test-Path "$venv\Scripts\python.exe")) {
 & "$venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check -r "$PSScriptRoot\vision\requirements.txt"
 if ($LASTEXITCODE) { Stop-Setup 'The Python packages did not install. Check the internet connection and try again.' }
 
-Write-Step 'AI models (about 2.2 GB the first time)'
+Write-Step 'AI models (about 2.5 GB the first time)'
 $hf = 'https://huggingface.co'
 $clip = "$hf/Xenova/clip-vit-base-patch16/resolve/main"
 $mini = "$hf/openbmb/MiniCPM-V-4.7-1B-gguf/resolve/main"
@@ -49,6 +49,8 @@ $files = @(
     @('models\clip\tokenizer.json', "$clip/tokenizer.json", '72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85'),
     @('models\face\find.onnx', "$hf/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx", '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'),
     @('models\face\know.onnx', "$hf/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx", '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79'),
+    @('models\seek\model.onnx', "$hf/onnx-community/owlv2-base-patch16-ensemble-ONNX/resolve/main/onnx/model_fp16.onnx", '694e2ae55306381ec0643edeb272ba6a4987820cb578ff38323210bc89fdb96d'),
+    @('models\seek\tokenizer.json', "$hf/onnx-community/owlv2-base-patch16-ensemble-ONNX/resolve/main/tokenizer.json", 'e277946093d72c7748281a6a344d6c79a5226c48954d6797dc36984aea23ac60'),
     @('models\minicpm\model.gguf', "$mini/MiniCPM-V-4_7-1B-Q4_K_M.gguf", 'f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d'),
     @('models\minicpm\eyes.gguf', "$mini/mmproj-model-f16.gguf", 'fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900'),
     @('runner\r.zip', 'https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip', '77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07')

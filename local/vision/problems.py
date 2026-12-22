@@ -42,7 +42,7 @@ PROBLEMS = [
         "Restart the computer, open Ubuntu once from the Start menu and choose a user name.",
         "If it says virtualization is off, turn on Intel VT-x or AMD-V in the computer's BIOS. A technician can do this in five minutes.",
         "Run install.bat again."]),
-    p("S5", "The alert engine is not running", "Health shows the engine in red. Cameras still show a picture, but restricted areas raise no alerts.", [
+    p("S5", "The alert engine is not running", "Health shows the engine in red. Cameras still show a picture, but no area raises alerts.", [
         "Wait one minute. The engine restarts itself.",
         "If it stays red, close both Arivien windows and double-click start.bat.",
         "If the engine window says address already in use, restart the computer. An old copy is still running.",
@@ -141,17 +141,17 @@ PROBLEMS = [
         "Company networks often keep cameras apart (VLAN). Ask IT to let this computer reach them."]),
     p("C10", "Battery and cloud-only cameras", "Ring, Blink, Arlo, Google Nest and other battery cameras offer no video address.", [
         "Install Home Assistant and add the camera there. Then use Add camera, Home Assistant.",
-        "Expect delays. Battery cameras sleep to save power, so they are not suitable for restricted areas.",
+        "Expect delays. Battery cameras sleep to save power, so they are not suitable for guarded areas.",
         "For places that matter, use a wired camera with ONVIF or RTSP."]),
     p("C11", "One channel of the recorder stays black", "Other channels of the same recorder work.", [
         "Check that channel on the recorder's own screen. If it is black there too, the camera or its cable is the cause.",
         "Give the Arivien user the right to view that channel.",
         "Turn on the sub stream for that channel, or choose Sharp."]),
     p("C12", "No free place for another camera", "Arivien takes 16 cameras on one computer.", [
-        "Remove cameras you do not need, or leave out channels without a restricted area.",
+        "Remove cameras you do not need, or leave out channels without an area.",
         "Use a second computer for the other cameras.",
         "Watch the checks a second in Health. Under 3, the computer has too many cameras (see D3)."]),
-    p("C13", "A camera was moved, covered or painted", "The restricted area no longer fits, or the picture shows the wrong place.", [
+    p("C13", "A camera was moved, covered or painted", "Its areas no longer fit, or the picture shows the wrong place.", [
         "Look at the last recording before the change to see who was there.",
         "Put the camera back, open it in Arivien and draw the area again.",
         "Walk through the area once to test it."],
@@ -172,7 +172,7 @@ PROBLEMS = [
         "Plug in the laptop. On battery it runs much slower.",
         "Choose Smooth pictures and remove cameras you do not need.",
         "Health shows whether the graphics card is used. Without one, expect about 2 checks a second for all cameras together.",
-        "Restricted areas need at least 3 checks a second."]),
+        "Areas need at least 3 checks a second."]),
     p("D4", "The computer is hot or loud", "The fan runs all the time and detection gets slower.", [
         "Place the computer where air can move, never in a closed cupboard.",
         "Clean the air openings.",
@@ -186,8 +186,8 @@ PROBLEMS = [
         "Full protective suits, lying people and people behind machines are harder to detect. Test this in your place."]),
     p("D6", "It sees people who are not there", "Posters, mannequins, mirrors, a coat on a chair or a TV count as a person.", [
         "Open the camera and use Ignore an area for the poster, TV or mirror.",
-        "Set Alert to After 5 seconds.",
-        "Draw the restricted area smaller, on the floor where people really stand."]),
+        "Click the area and set Alert after to 5 seconds.",
+        "Draw the area smaller, on the floor where people really stand."]),
     p("D7", "A pet or object gets the wrong name", "The parrot is called bird, or the cat gets another cat's name.", [
         "Open Pets and objects and teach it 5 to 10 clear pictures from different angles.",
         "Forget a wrong name and teach it again.",
@@ -195,22 +195,30 @@ PROBLEMS = [
     p("D8", "Helmets, masks, gloves or fire are not detected", "You expected an alert for missing safety gear or smoke.", [
         "This version does not do that. It detects people, animals, vehicles and common objects.",
         "Never use Arivien as a smoke detector or a machine safety stop. Use certified equipment for that."]),
+    p("D9", "Forklifts or ambulances are not found", "A forklift drives past and nothing is counted, or Health says the forklift model is missing.", [
+        "If Health says the model is missing, run install.bat again. It downloads about 310 MB.",
+        "Test with your own forklift. Yellow or orange counterbalance trucks in good light work best. Dark or half hidden ones, reach trucks and pallet jacks are often missed.",
+        "The forklift should fill at least a tenth of the picture height. Arivien looks about once a second, so one that crosses in under two seconds can be missed.",
+        "Small tractors and loaders can be taken for a forklift.",
+        "Ambulances count as vehicles. The word possible ambulance is a guess from the picture: fire engines and white vans can look alike. Never let anything important depend on it."],
+      "Do not use Arivien to prevent collisions. Use certified equipment for that."),
     # ------------------------------------------------------------ A
-    p("A1", "Someone was in the area and there was no alert", "The most important problem to solve. The camera's page says why under Restricted area.", [
-        "Is Alert when someone is in this area switched on?",
+    p("A1", "Someone was in the area and there was no alert", "The most important problem to solve. The camera's page says why under Areas.", [
+        "Is the area on, and set to Alert? An area set to Count raises no alarm.",
         "Is the person known and allowed there? Then no alert is correct. Test with someone unknown, or change where that person may be.",
         "Is the area large enough? Draw it on the floor, where feet stand, and wider than a person.",
-        "Look at Alert: After 30 seconds means nothing happens before that.",
-        "Look at Restricted hours. Outside them there are no alerts.",
+        "Look at Alert after: 30 seconds means nothing happens before that.",
+        "Look at Active. Outside its hours an area raises no alerts.",
         "Check Health: the engine and detection must be green.",
         "Was the person seen at all? If there was no box around them, go to D5."],
-      "Walk through every restricted area once a week and check that the alert and the phone message arrive."),
+      "Walk through every guarded area once a week and check that the alert and the phone message arrive."),
     p("A2", "Too many alerts", "People stop looking at them, which is dangerous.", [
         "Draw the area tighter. Leave out paths where people may walk.",
-        "Set Alert to After 5 or 15 seconds.",
-        "Set Restricted hours, for example only at night.",
+        "Set Alert after to 5 or 15 seconds.",
+        "Set Active to certain hours, for example only at night.",
+        "Set It counts as inside when to Feet, so that someone leaning over the line does not count.",
         "Name the people who work there and allow them in that area.",
-        "Switch off Alert for animals too, if a cat visits.",
+        "Untick Animals in the area, if a cat visits.",
         "Use Ignore an area for doors with glass, screens and roads."]),
     p("A3", "The alert does not go away", "The red bar stays although nobody is there.", [
         "Press Acknowledge. The sound stops and the alert stays in the list.",
@@ -220,6 +228,13 @@ PROBLEMS = [
         "Turn on the alarm sound with the bell at the top. Browsers block sound until you click once after opening the page.",
         "Check the volume and the chosen speaker in Windows.",
         "Keep the page open. A closed page makes no sound, but phone messages still arrive."]),
+    p("A5", "The count of people or vehicles is wrong", "The Areas screen shows more or fewer entries than there were.", [
+        "Draw the area on the floor, large enough that people take two or three steps in it. A thin line is easy to miss.",
+        "Choose Feet or wheels. Then people who only pass in front of the area do not count.",
+        "At a door, switch on Only count those who come in from outside the area. People leaving are then not counted.",
+        "People who are hidden behind others for more than 3 seconds can be counted twice. Hang the camera higher.",
+        "One person who leaves and comes back counts again. This is an entry count, not a number of different people.",
+        "Compare with a count by hand for 15 minutes before you rely on the numbers."]),
     # ------------------------------------------------------------ N
     p("N1", "The message service cannot be reached", "Health shows the phone in red. Messages wait and are sent later.", [
         "Check the internet connection of the computer.",
@@ -376,13 +391,13 @@ PLACES = [
       ("The cat triggers the alarm at night", "A2"), ("Children hold a photo up to the camera", "P2"),
       ("The router was restarted and cameras are gone", "C1"), ("The phone was lost", "N6")]),
     ("Small shop", "Choose Workplace", [
-        "Draw the restricted area behind the counter and at the store room, not at the entrance.",
-        "Allow the staff there. Set restricted hours for the shop floor from closing to opening.",
+        "Use the setups Staff area and Cash counter, and Entrance to count visitors.",
+        "Allow the staff on the People screen. Add an area for the shop floor that is active from closing to opening.",
         "Put the computer and router on a UPS."],
      [("Power cut in the evening", "S9"), ("Reflections in the shop window", "D6"), ("The sun shines into the lens", "C8"),
       ("The disk is full after a week", "R1"), ("The police want a video of a theft", "R4"), ("No sound at the till", "A4")]),
     ("Mall and public place", "Choose Public place", [
-        "Nobody is recognised and no face data is kept. Only restricted areas raise alerts.",
+        "Nobody is recognised and no face data is kept. Areas still count and raise alerts.",
         "Use it for service corridors, plant rooms, roof doors and closed shops at night.",
         "Plan one computer for up to 16 cameras, fewer if it is slow. Test with your own cameras first."],
      [("Crowds: some people are hidden behind others", "D5"), ("Mannequins and large posters", "D6"),
@@ -390,7 +405,7 @@ PLACES = [
       ("Too many cameras for one computer", "C12"), ("A visitor asks for their picture to be deleted", "X3")]),
     ("Office", "Choose Workplace", [
         "Tell staff in writing before switching on recognition or the time report. Many countries require more than that.",
-        "Use restricted areas for the server room, archive and cash office.",
+        "Use the setups Server room, Office after hours and Reception.",
         "The time report shows time on camera, not work. Do not judge people by it."],
      [("An employee objects", "X2"), ("IT blocks the messages", "N1"), ("Someone left the company", "N6"),
       ("The computer sleeps at night", "S8"), ("A glass wall shows people from the next room", "D6"), ("Two people look alike", "P2")]),
@@ -399,7 +414,13 @@ PLACES = [
         "Use wired cameras in protective housings and clean the lenses every week.",
         "Arivien does not replace light curtains, emergency stops or any other certified safety device."],
      [("Dust, steam or oil on the lens", "C8"), ("Vibration moved the camera", "C13"), ("Helmets and masks hide faces", "P1"),
-      ("Forklifts block the view", "D5"), ("Cable longer than 100 metres", "C7"), ("Heat in the control cabinet", "D4")]),
+      ("Forklifts are missed", "D9"), ("Cable longer than 100 metres", "C7"), ("Heat in the control cabinet", "D4")]),
+    ("Hospital and clinic", "Choose Workplace, or Public place where patients are seen", [
+        "Never point a camera at treatment, changing or patient rooms. Ask your data protection officer before you start.",
+        "Use the setups Emergency entrance, Medicine or equipment room, Corridor section and Ambulance entrance.",
+        "Arivien is not a medical device and not a patient alarm. It must never be the only thing that calls for help."],
+     [("Ambulances are not named", "D9"), ("Visitors in the corridor set off alerts", "A2"), ("Masks hide faces", "P1"),
+      ("The number of visitors looks wrong", "A5"), ("A patient asks for their pictures", "X3"), ("Mirrors and glass doors", "D6")]),
     ("Pharmacy and clean rooms", "Choose Workplace", [
         "Full suits hide faces. Control entry with badges and use Arivien to notice people in the wrong room.",
         "Arivien is not a validated system for GMP records. Check with your quality department before using it in a regulated process.",

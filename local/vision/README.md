@@ -1,12 +1,13 @@
 # Arivien live screen (Windows PC, no Docker)
 
 Watches webcams and CCTV (RTSP) cameras, recognises people, animals, vehicles
-and objects, and raises restricted-area alerts through the Arivien engine.
+and objects, counts who comes in, and raises alerts through the Arivien engine.
 Everything runs on this computer. Screen: http://localhost:8090
 
 | Part | Used for |
 |---|---|
 | RF-DETR medium | Live detection (80 kinds of things) |
+| OWLv2 | Finding forklifts, only where an area asks for them |
 | YuNet and SFace | Finding and recognising faces |
 | CLIP ViT-B/16 | Search in plain words, bird types, things you teach it |
 | MiniCPM-V 4.7 1B | Alert descriptions and questions about a picture |
@@ -31,12 +32,12 @@ runs, but slowly: about 2 checks a second in total, shared by all cameras.
    user name.
 3. Get this branch: `git clone -b live-screen https://github.com/txrunx/arivien-vision.git`
 4. In the `local` folder, double-click **install.bat**. It downloads about
-   2.2 GB, checks every file, and can be run again if it stops.
+   2.5 GB, checks every file, and can be run again if it stops.
 5. Double-click **start.bat**. The page opens at http://localhost:8090.
    MiniCPM-V needs up to a minute more before it answers questions.
 
 The first start asks whether this is a home, a workplace or a public place. Your
-webcam starts as a restricted area, so an alert as soon as you appear is correct
+webcam starts as a guarded area, so an alert as soon as you appear is correct
 until you name yourself on the People screen.
 
 Already installed an older version? Get the new code with `git pull` and run
@@ -50,7 +51,9 @@ If Windows warns about the .bat files, you can read them first: they only run
 ### What to test, and what to send back
 
 - Your pets and objects in **Test photos**: what did it get wrong?
-- Walk in and out of a restricted area: was any alert missed or false?
+- Walk in and out of a guarded area: was any alert missed or false?
+- **Areas:** count by hand for a few minutes. Does the Areas screen agree?
+- Forklifts and ambulances, if you have any: these were tested on very few photos.
 - **Phone:** did the test message arrive, and how late?
 - A real CCTV camera with **Add camera**: brand, model, and did it show a picture?
 - Your graphics card, and the "checks/s" number under the picture.
@@ -66,10 +69,10 @@ Delete the `arivien-webcam` folder in your Windows user folder, and
 ## People
 
 - **Home** and **Workplace** recognise faces. **Public place** recognises nobody
-  and keeps no face data; restricted areas still work.
+  and keeps no face data; areas still work.
 - Each person has one ID. A stranger becomes "Visitor 12" and keeps that number
   when they return. Name them once and every camera knows them.
-- For each person, choose where they may be. People allowed in a restricted area
+- For each person, choose where they may be. People allowed on a camera
   do not raise an alert there. Strangers, and people in the wrong place, do.
   Someone whose face is not seen counts as unknown after 3 seconds.
 - **Time report** (Workplace, off at first): time on camera and time with a phone
@@ -90,10 +93,15 @@ staff before switching this on.
 
 ## What each camera can do
 
-- **Draw area:** the restricted area. **Ignore area:** a TV, poster or road that
-  should never count.
-- Click a camera to open it. There you set restricted hours (for example 22:00 to 06:00), how long someone
-  must stay before an alert, and what to record.
+- Click a camera to open it. **Add area** offers 20 ready-made setups for shops,
+  factories, warehouses, hospitals and offices; choose one and draw it on the
+  picture. A camera can have 6 areas. **Ignore an area** is for a TV, poster or
+  road that should never count.
+- An area can **alert** when someone is in it, **count** who comes in, or alert
+  when it has been **empty** too long. It can watch for people, vehicles,
+  forklifts and animals, at certain hours, and after a waiting time.
+- The **Areas** screen shows entries for each hour of a day, with pictures, and a
+  CSV file for Excel. One person who leaves and comes back counts again.
 - **Recordings:** every alert is saved from 5 seconds before to 5 seconds after,
   up to 2 minutes. Non-stop recording is off until you choose it. The oldest
   video is deleted at the limit you set (3 GB at first); **Keep** protects one.

@@ -22,7 +22,7 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
-from detector import GPU
+from detector import GPU, iou
 
 
 def session(path, gpu=False):
@@ -49,6 +49,21 @@ KINDS = {
 }
 
 
+# Working vehicles, told apart by several descriptions each. Only used to check
+# a guess: is this really a forklift, does this van look like an ambulance?
+WORK = {
+    "forklift": ["a photo of a forklift", "a forklift truck lifting pallets", "a yellow forklift in a warehouse"],
+    "ambulance": ["a photo of an ambulance", "an emergency ambulance vehicle with a red cross"],
+    "truck": ["a photo of a truck", "a lorry"], "pickup truck": ["a photo of a pickup truck"], "car": ["a photo of a car"],
+    "van": ["a photo of a delivery van"], "bus": ["a photo of a bus"], "tractor": ["a photo of a farm tractor", "a tractor in a field"],
+    "fire engine": ["a photo of a fire engine"], "police car": ["a photo of a police car"], "digger": ["a photo of a bulldozer or excavator"],
+    "golf cart": ["a photo of a golf cart"], "cart": ["a photo of a hand cart or trolley"], "motorcycle": ["a photo of a motorcycle"],
+    "bicycle": ["a photo of a bicycle"], "tow truck": ["a photo of a tow truck"], "garbage truck": ["a photo of a garbage truck"],
+    "train": ["a photo of a train"], "airport vehicle": ["a photo of an airport baggage vehicle"],
+    "other": ["a photo of a machine", "a photo of furniture", "a photo of a person"],
+}
+
+
 class Clip:
     MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32).reshape(3, 1, 1)
     STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32).reshape(3, 1, 1)
@@ -58,6 +73,7 @@ class Clip:
         self.tok = Tokenizer.from_file(str(home / "tokenizer.json"))
         self.kinds = {k: (v, self.text([f"a photo of a {n}, a type of {k}" for n in v]))
                       for k, v in KINDS.items()}
+        self.work = unit(np.stack([self.text(v).mean(0) for v in WORK.values()]))
 
     def image(self, img):
         h, w = img.shape[:2]
@@ -90,6 +106,62 @@ class Clip:
         p /= p.sum()
         i = int(p.argmax())
         return (names[i], float(p[i])) if p[i] >= 0.6 else None
+
+    def like(self, name, vec):
+        """How much this looks like one of WORK, from 0 to 1."""
+        p = np.exp(100 * (self.work @ vec))
+        return float(p[list(WORK).index(name)] / p.sum())
+
+
+class Seeker:
+    """Finds forklifts with OWLv2 (Apache-2.0), a detector that is told in words
+    what to look for. It is slow, so it only runs for areas that ask for
+    forklifts, and is loaded the first time one does."""
+    ASK = ["a photo of a forklift", "a photo of a truck", "a photo of a car", "a photo of a bus", "a photo of a van", "a photo of a tractor",
+           "a photo of a fire truck", "a photo of a cart", "a photo of a golf cart", "a photo of a motorcycle", "a photo of a pallet jack"]
+
+    def __init__(self, home, clip, gpu=True):
+        self.home, self.clip, self.gpu, self.net = home, clip, gpu, None
+        self.error = ""
+
+    def there(self):
+        return (self.home / "model.onnx").exists()
+
+    def load(self):
+        tok = Tokenizer.from_file(str(self.home / "tokenizer.json"))
+        rows = [tok.encode(q).ids for q in self.ASK]
+        n = max(map(len, rows))
+        self.words = dict(input_ids=np.array([r + [0] * (n - len(r)) for r in rows], np.int64),
+                          attention_mask=np.array([[1] * len(r) + [0] * (n - len(r)) for r in rows], np.int64))
+        self.net = session(self.home / "model.onnx", self.gpu)
+
+    def __call__(self, img, sure=0.3, agree=0.3):
+        """Boxes of forklifts. Both models must agree."""
+        try:
+            if self.net is None:
+                self.load()
+            side = max(img.shape[:2])
+            pad = np.full((side, side, 3), 127, np.uint8)
+            pad[:img.shape[0], :img.shape[1]] = img
+            x = cv2.cvtColor(cv2.resize(pad, (960, 960), interpolation=cv2.INTER_AREA if side > 960 else cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
+            x = (x.transpose(2, 0, 1).astype(np.float32) / 255 - Clip.MEAN) / Clip.STD
+            with GPU:
+                logits, boxes = self.net.run(["logits", "pred_boxes"], dict(self.words, pixel_values=x[None]))
+        except Exception:
+            self.net = None  # start again next time, for example after a graphics driver fault
+            raise
+        p = 1 / (1 + np.exp(-logits[0].astype(np.float32)))
+        score, out = np.where(p.argmax(1) == 0, p[:, 0], 0), []
+        for i in np.argsort(-score)[:12]:
+            cx, cy, w, h = (float(v) * side for v in boxes[0][i])
+            box = (max(0, cx - w / 2), max(0, cy - h / 2), min(img.shape[1], cx + w / 2), min(img.shape[0], cy + h / 2))
+            if score[i] < sure or min(box[2] - box[0], box[3] - box[1]) < 16 or any(iou(box, b) > 0.4 for b in out):
+                continue
+            mx, my = 0.08 * w, 0.08 * h
+            crop = img[int(max(0, box[1] - my)):int(box[3] + my) + 1, int(max(0, box[0] - mx)):int(box[2] + mx) + 1]
+            if self.clip.like("forklift", self.clip.image(crop)) >= agree:
+                out.append(box)
+        return out
 
 
 def end_with_us(proc):

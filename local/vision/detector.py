@@ -14,6 +14,8 @@ COCO = ("person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic lig
         "bed,dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,"
         "refrigerator,book,clock,vase,scissors,teddy bear,hair drier,toothbrush").split(",")
 ANIMALS = {"bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe"}
+VEHICLES = {"bicycle", "car", "motorcycle", "bus", "truck"}
+LARGE = {"car", "bus", "truck"}  # the detector often changes its mind between these
 
 
 # Shared by every model: two running at once crash the NVIDIA driver (DirectML).
@@ -87,6 +89,63 @@ class Detector:
             if all(iou(box, o[2]) < 0.75 for o in out):
                 out.append((label, float(score[i]), tuple(map(float, box))))
         return out
+
+
+def once(found):
+    """One vehicle is sometimes reported as a car and as a truck. Keep the surer."""
+    out = []
+    for f in sorted(found, key=lambda f: -f[1]):
+        if not (f[0] in LARGE and any(o[0] in LARGE and iou(o[2], f[2]) > 0.6 for o in out)):
+            out.append(f)
+    return out
+
+
+class Forklifts:
+    """Adds forklifts, which the detector does not know, for one camera. A second
+    model looks about once a second (see brain.Seeker); in between, a forklift is
+    followed through the truck or car the detector takes it for."""
+
+    def __init__(self):
+        self.asked, self.answer, self.missed, self.lock = -99.0, None, {}, threading.Lock()
+
+    def due(self, moved, tracks, now):
+        mine = [t for t in tracks if t["label"] == "forklift"]
+        unsure = any(t["peak"] < 2 for t in mine)
+        return now - self.asked >= (1 if moved or unsure else 10)
+
+    def tell(self, boxes):
+        with self.lock:
+            self.answer = boxes
+
+    def merge(self, found, tracks):
+        """Returns what was found, and forklifts that need not be seen this time."""
+        with self.lock:
+            new, self.answer = self.answer, None
+        mine = [t for t in tracks if t["label"] == "forklift"]
+        out, seen = [], []
+        for label, score, box in found:
+            if label in LARGE | {"motorcycle", "train"} and any(iou(b, box) > 0.45 for b in [t["box"] for t in mine] + (new or [])):
+                if any(iou(b, box) > 0.45 for b in seen):
+                    continue
+                label, score = "forklift", 0.7
+                seen.append(box)
+            out.append((label, score, box))
+        for b in new or []:
+            if not any(iou(b, s) > 0.3 for s in seen):
+                out.append(("forklift", 0.85, b))
+                seen.append(b)
+        rest = set()
+        for t in mine:
+            if any(iou(b, t["box"]) > 0.2 for b in new or []):
+                self.missed.pop(t["id"], None)
+            elif new is not None:
+                self.missed[t["id"]] = self.missed.get(t["id"], 0) + 1
+            if self.missed.get(t["id"], 0) < 3:
+                rest.add(t["id"])
+        self.missed = {t["id"]: self.missed[t["id"]] for t in mine if t["id"] in self.missed}
+        # Three looks in a row without it: it was something else, or it left.
+        return [f for f in out if f[0] != "forklift" or not any(
+            self.missed.get(t["id"], 0) >= 3 and iou(t["box"], f[2]) > 0.45 for t in mine)], rest
 
 
 class Look:
@@ -247,14 +306,18 @@ class Tracker:
         self.last = now
         found = [f for f in found if f[1] >= self.keep]
         pairs = sorted(((self.match(t, f[2], now), i, j) for i, t in enumerate(self.tracks)
-                        for j, f in enumerate(found) if t["label"] == f[0]), reverse=True)
+                        for j, f in enumerate(found) if t["label"] == f[0] or {t["label"], f[0]} <= LARGE), reverse=True)
         used, taken = set(), set()
         for good, i, j in pairs:
             if good <= 0 or i in used or j in taken:
                 continue
             used.add(i)
             taken.add(j)
-            t, (_, score, box) = self.tracks[i], found[j]
+            t, (label, score, box) = self.tracks[i], found[j]
+            if label in LARGE:  # call it what it was called most often
+                votes = t.setdefault("called", {t["label"]: 1})
+                votes[label] = votes.get(label, 0) + score
+                t["label"] = max(votes, key=votes.get)
             dt = max(now - t["seen"], 1e-3)
             move = [((box[k] + box[k + 2]) - (t["box"][k] + t["box"][k + 2])) / 2 / dt for k in (0, 1)]
             old = t.get("speed", move)
